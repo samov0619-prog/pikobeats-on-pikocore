@@ -378,6 +378,17 @@ void reset_clock_input_state() {
   midi_timing_count = 24 * MIDI_RESET_EVERY_BEAT - 1;
 }
 
+bool piko_clock_input_ittybittymidi() {
+  return clock_input_ittybittymidi;
+}
+
+bool piko_set_clock_input_ittybittymidi(bool enabled) {
+  if (clock_input_ittybittymidi == enabled) return true;
+  clock_input_ittybittymidi = enabled;
+  reset_clock_input_state();
+  return true;
+}
+
 // =====================================================================
 // flash save / load
 // =====================================================================
