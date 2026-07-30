@@ -3,6 +3,8 @@
 #include <string.h>
 
 #include "hardware/flash.h"
+#include "hardware/sync.h"
+#include "pico/multicore.h"
 
 #ifndef XIP_BASE
 #define XIP_BASE 0x10000000u
@@ -18,6 +20,7 @@ uint32_t flash_total_bytes = PIKO_COMPILED_FLASH_TOTAL_BYTES;
 uint32_t audio_capacity_bytes = 0;
 bool bank_valid = false;
 volatile bool bank_mutating = false;
+critical_section_t flash_write_lock;
 
 const PikoBankHeader* flash_header() {
   return reinterpret_cast<const PikoBankHeader*>(XIP_BASE + PIKO_AUDIO_FLASH_OFFSET);
@@ -77,12 +80,26 @@ uint32_t clamp_sample_index(uint32_t sample_index) {
 }  // namespace
 
 void piko_audio_bank_init() {
+  critical_section_init(&flash_write_lock);
+  multicore_lockout_victim_init();
   const uint32_t detected_flash_total_bytes = detect_flash_total_bytes();
   flash_total_bytes = detected_flash_total_bytes < PIKO_COMPILED_FLASH_TOTAL_BYTES
                           ? detected_flash_total_bytes
                           : PIKO_COMPILED_FLASH_TOTAL_BYTES;
   audio_capacity_bytes = capacity_from_flash_size(flash_total_bytes);
   piko_audio_bank_rescan();
+}
+
+uint32_t piko_flash_write_begin() {
+  critical_section_enter_blocking(&flash_write_lock);
+  multicore_lockout_start_blocking();
+  return save_and_disable_interrupts();
+}
+
+void piko_flash_write_end(uint32_t interrupt_state) {
+  restore_interrupts(interrupt_state);
+  multicore_lockout_end_blocking();
+  critical_section_exit(&flash_write_lock);
 }
 
 void piko_audio_bank_rescan() {

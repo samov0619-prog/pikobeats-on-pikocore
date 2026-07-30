@@ -70,6 +70,8 @@ void piko_audio_bank_rescan();
 bool piko_audio_bank_valid();
 bool piko_audio_bank_mutating();
 void piko_audio_bank_set_mutating(bool mutating);
+uint32_t piko_flash_write_begin();
+void piko_flash_write_end(uint32_t interrupt_state);
 uint32_t piko_audio_sample_count();
 uint32_t piko_audio_audio_bytes();
 uint32_t piko_audio_capacity_bytes();

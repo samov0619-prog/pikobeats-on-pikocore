@@ -6,6 +6,7 @@
 #include "PikoAudioBank.h"
 #include "hardware/flash.h"
 #include "pico/bootrom.h"
+#include "pico/multicore.h"
 #include "pico/stdlib.h"
 #include "tusb.h"
 
@@ -243,7 +244,9 @@ void handle_read() {
 
 void erase_bank_header() {
   piko_audio_bank_set_mutating(true);
+  const uint32_t interrupt_state = piko_flash_write_begin();
   flash_range_erase(PIKO_AUDIO_FLASH_OFFSET, PIKO_BANK_HEADER_SIZE);
+  piko_flash_write_end(interrupt_state);
   piko_audio_bank_rescan();
   piko_audio_bank_set_mutating(false);
 }
@@ -297,7 +300,11 @@ void handle_write() {
 
   piko_audio_bank_set_mutating(true);
 
-  flash_range_erase(PIKO_AUDIO_FLASH_OFFSET, PIKO_BANK_HEADER_SIZE);
+  {
+    const uint32_t interrupt_state = piko_flash_write_begin();
+    flash_range_erase(PIKO_AUDIO_FLASH_OFFSET, PIKO_BANK_HEADER_SIZE);
+    piko_flash_write_end(interrupt_state);
+  }
 
   uint32_t bytes_written = PIKO_BANK_HEADER_SIZE;
   uint32_t audio_flash_off = PIKO_AUDIO_FLASH_OFFSET + PIKO_BANK_HEADER_SIZE;
@@ -317,17 +324,23 @@ void handle_write() {
 
     const uint32_t page_off = audio_flash_off + (bytes_written - PIKO_BANK_HEADER_SIZE);
     if (page_off >= next_erase) {
+      const uint32_t interrupt_state = piko_flash_write_begin();
       flash_range_erase(next_erase, kFlashSectorSize);
+      piko_flash_write_end(interrupt_state);
       next_erase += kFlashSectorSize;
     }
+    const uint32_t interrupt_state = piko_flash_write_begin();
     flash_range_program(page_off, page_buf, sizeof(page_buf));
+    piko_flash_write_end(interrupt_state);
     bytes_written += page_fill;
   }
 
   memset(page_buf, 0xff, sizeof(page_buf));
   for (uint32_t offset = 0; offset < PIKO_BANK_HEADER_SIZE; offset += kFlashPageSize) {
     memcpy(page_buf, header_staging + offset, kFlashPageSize);
+    const uint32_t interrupt_state = piko_flash_write_begin();
     flash_range_program(PIKO_AUDIO_FLASH_OFFSET + offset, page_buf, sizeof(page_buf));
+    piko_flash_write_end(interrupt_state);
   }
 
   piko_audio_bank_rescan();
@@ -360,6 +373,7 @@ void piko_sample_manager_set_ready() {
 }
 
 void piko_sample_manager_core() {
+  multicore_lockout_victim_init();
   while (true) {
     service_usb();
     if (!serial_connected()) {
