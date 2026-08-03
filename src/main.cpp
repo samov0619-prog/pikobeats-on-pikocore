@@ -660,9 +660,15 @@ int main(void) {
       int held = -1;
       for (uint8_t i = 0; i < NUM_BUTTONS; i++)
         if (input_button[i].On()) held = i;
-      uint16_t ctx = shift ? 0x100 : (held >= 0 ? (uint16_t)held : 0x1ff);
+      uint16_t ctx = held >= 0 ? (uint16_t)held : 0x1ff;
+      if (shift) {
+        if (input_button[0].On()) ctx = 0x101;
+        else if (input_button[1].On()) ctx = 0x102;
+        else if (input_button[7].On()) ctx = 0x107;
+        else ctx = 0x100;
+      }
       if (ctx != shift_ctx_last) {
-        for (uint8_t k = 0; k < NUM_KNOBS; k++) input_knob[k].Reset();
+        for (uint8_t k = 0; k < NUM_KNOBS; k++) input_knob[k].Capture();
         shift_ctx_last = ctx;
       }
       bool changed = false;
@@ -718,7 +724,12 @@ int main(void) {
         for (uint8_t i = 0; i < NUM_BUTTONS; i++) {  // track edit (multi-hold ok)
           if (!input_button[i].On()) continue;
           current_track = i;
-          if (input_knob[1].Changed()) { track[i].pattern_idx = (uint8_t)kmap(1, 0, NUMPATTERNS - 1); recompute_track(i); changed = true; }
+          if (input_knob[1].Changed()) {
+            track[i].pattern_idx = (uint8_t)kmap(1, 0, NUMPATTERNS - 1);
+            track[i].rotate = 0;
+            recompute_track(i);
+            changed = true;
+          }
           if (input_knob[2].Changed()) { track[i].rotate = (uint8_t)kmap(2, 0, NUM_STEPS - 1); recompute_track(i); changed = true; }
           if (count && input_knob[0].Changed()) { voice[i].sample = (uint16_t)kmap(0, 0, count - 1); changed = true; }
         }
