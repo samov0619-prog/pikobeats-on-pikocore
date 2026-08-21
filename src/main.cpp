@@ -71,6 +71,7 @@
 #define NUM_PHASES 64
 #define PHASES_PER_STEP (NUM_PHASES / NUM_STEPS)
 #define DISTORTION_MAX 30
+#define DISTORTION_GATE 4
 #define AUDIO_PIN 20
 #define CLOCK_PIN 22   // sync IN  (also one-wire MIDI)
 #define TRIGO_PIN 21   // sync OUT (PikoBeats CLOCKOUT)
@@ -260,6 +261,15 @@ static inline void render_audio_frame() {
   }
   if (mix > 127) mix = 127;
   if (mix < -127) mix = -127;
+
+  if (distortion > 0) {
+    // Do not turn 8-bit quantization tails into audible distortion.
+    if (mix >= -DISTORTION_GATE && mix <= DISTORTION_GATE) {
+      mix = 0;
+    } else {
+      mix -= mix > 0 ? DISTORTION_GATE : -DISTORTION_GATE;
+    }
+  }
 
   uint8_t a = (uint8_t)(128 + mix);
 
