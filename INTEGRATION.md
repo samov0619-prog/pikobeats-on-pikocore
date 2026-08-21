@@ -166,6 +166,7 @@ kick, snare, closed hat, open hat, clap, tom, percussion, crash. После за
 Плюшки pikocore (на SHIFT-страницах, чтобы не мешать основному UX):
 - **SHIFT + кнопка0**: PRG = мастер-громкость, A = LPF cutoff, B = distortion.
 - **SHIFT + кнопка1**: PRG = источник клока (внутренний / MIDI-in).
+- **SHIFT + кнопка4**: A = reverb от малой комнаты (dry) до стадиона (100% wet).
 - **SHIFT + кнопка7** (удержать ~1 с): сохранить всё во flash. Загрузка — автоматом при старте.
 
 LED `i` горит, когда трек `i` срабатывает на текущем шаге.
