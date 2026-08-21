@@ -273,14 +273,13 @@ static inline void render_audio_frame() {
 
   uint8_t a = (uint8_t)(128 + mix);
 
-  if (distortion > 0 && a != 128) {  // pikocore wavefold/distortion
-    if (a > 128) {
-      if (a < (255 - distortion)) a += distortion; else a = 255 - distortion;
-      a = 128 + ((a - 128) / ((distortion >> 4) + 1));
-    } else {
-      if (a > distortion) a -= distortion; else a = distortion - a;
-      a = 128 - ((128 - a) / ((distortion >> 4) + 1));
-    }
+  if (distortion > 0) {
+    // Drive the centered mix into a symmetric hard clip for usable saturation.
+    int32_t driven = ((int32_t)a - 128) * (256 + (int32_t)distortion * 64);
+    driven >>= 8;
+    if (driven > 127) driven = 127;
+    if (driven < -127) driven = -127;
+    a = (uint8_t)(128 + driven);
   }
   if (filter_fc <= LPF_MAX) {
     a = filter_lpf_fat((int32_t)a, filter_fc);
