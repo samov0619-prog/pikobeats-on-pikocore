@@ -283,10 +283,10 @@ static inline void render_audio_frame() {
     }
   }
   if (filter_fc <= LPF_MAX) {
-    a = filter_lpf_one_pole((int32_t)a, filter_fc);
+    a = filter_lpf_fat((int32_t)a, filter_fc);
   } else {
-    // Keep the one-pole state warm while bypassed to avoid a stale-state click on entry.
-    (void)filter_lpf_one_pole((int32_t)a, LPF_MAX);
+    // Keep the filter state warm while bypassed to avoid a stale-state click on entry.
+    (void)filter_lpf_fat((int32_t)a, LPF_MAX);
   }
 
   audio_now = a;

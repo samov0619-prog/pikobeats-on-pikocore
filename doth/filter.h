@@ -1,9 +1,11 @@
 #define LPF_MAX 45
 int32_t x1_f, x2_f, y1_f, y2_f;
 int32_t lpf_one_pole_state = 128;
+int32_t lpf_fat_stage1 = 128, lpf_fat_stage2 = 128;
 static inline void filter_lpf_reset() {
   x1_f = x2_f = y1_f = y2_f = 128;
   lpf_one_pole_state = 128;
+  lpf_fat_stage1 = lpf_fat_stage2 = 128;
 }
 
 static inline uint8_t filter_lpf_one_pole(int32_t x, uint8_t f) {
@@ -13,6 +15,17 @@ static inline uint8_t filter_lpf_one_pole(int32_t x, uint8_t f) {
   if (lpf_one_pole_state < 0) lpf_one_pole_state = 0;
   if (lpf_one_pole_state > 255) lpf_one_pole_state = 255;
   return (uint8_t)lpf_one_pole_state;
+}
+
+static inline uint8_t filter_lpf_fat(int32_t x, uint8_t f) {
+  if (f > LPF_MAX) f = LPF_MAX;
+  const int32_t alpha = 30 + (int32_t)f * 4;
+  lpf_fat_stage1 += ((x - lpf_fat_stage1) * alpha) >> 8;
+  lpf_fat_stage2 += ((lpf_fat_stage1 - lpf_fat_stage2) * alpha) >> 8;
+  int32_t y = 3 * lpf_fat_stage1 - 2 * lpf_fat_stage2;
+  if (y < 0) y = 0;
+  if (y > 255) y = 255;
+  return (uint8_t)y;
 }
 
 uint8_t filter_lpf(int32_t x, int32_t f_, uint8_t q) {
