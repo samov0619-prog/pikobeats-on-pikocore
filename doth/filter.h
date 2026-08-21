@@ -1,5 +1,20 @@
 #define LPF_MAX 45
 int32_t x1_f, x2_f, y1_f, y2_f;
+int32_t lpf_one_pole_state = 128;
+static inline void filter_lpf_reset() {
+  x1_f = x2_f = y1_f = y2_f = 128;
+  lpf_one_pole_state = 128;
+}
+
+static inline uint8_t filter_lpf_one_pole(int32_t x, uint8_t f) {
+  if (f > LPF_MAX) f = LPF_MAX;
+  const int32_t alpha = 30 + (int32_t)f * 4;  // ~470 Hz to ~6.5 kHz at 24 kHz.
+  lpf_one_pole_state += ((x - lpf_one_pole_state) * alpha) >> 8;
+  if (lpf_one_pole_state < 0) lpf_one_pole_state = 0;
+  if (lpf_one_pole_state > 255) lpf_one_pole_state = 255;
+  return (uint8_t)lpf_one_pole_state;
+}
+
 uint8_t filter_lpf(int32_t x, int32_t f_, uint8_t q) {
   int32_t y;
   uint8_t f = f_;
@@ -145,6 +160,8 @@ uint8_t filter_lpf(int32_t x, int32_t f_, uint8_t q) {
   x1_f = x;
   y2_f = y1_f;
   y1_f = y;
+  if (y < 0) return 0;
+  if (y > 255) return 255;
   return (uint8_t)(y);
 }
 #define HPF_MAX 49

@@ -22,7 +22,7 @@
 //
 // CONTROLS
 //   Hold a track button (0..7) -> that track is selected; with it held:
-//       knob0 = sample (drum)     knob1 = pattern      knob2 = rotate pattern
+//       knob0 = sample (drum)     knob1 = pattern      knob2 = 64-phase groove shift
 //   Hold SHIFT (USR/GPIO24):
 //       knob0 = BPM (LED readout)  knob1 = pitch(cur trk)  knob2 = level(cur trk)
 //   SHIFT + button0 : knob0 = master vol   knob1 = LPF cutoff   knob2 = distortion
@@ -68,6 +68,8 @@
 #define NUM_KNOBS 3
 #define NUM_VOICES 8
 #define NUM_STEPS 16
+#define NUM_PHASES 64
+#define PHASES_PER_STEP (NUM_PHASES / NUM_STEPS)
 #define DISTORTION_MAX 30
 #define AUDIO_PIN 20
 #define CLOCK_PIN 22   // sync IN  (also one-wire MIDI)
@@ -102,13 +104,13 @@ static constexpr uint64_t STEP_IRQ_NUM = (uint64_t)PWM_IRQ_HZ * 15ull;  // 16th 
 #define TRACK_STRIDE 5
 #define TOFF_SAMPLE 0
 #define TOFF_PATTERN 1
-#define TOFF_ROTATE 2
+#define TOFF_PHASE 2
 #define TOFF_LEVEL 3     // level>>2 (0..250)
 #define TOFF_PITCH 4     // sampleincrement>>5 (64..256)
 #define SAVE_FORMAT 56
 #define SAVE_CHECKSUM 57
 #define SAVE_MAGIC 252
-#define SAVE_FORMAT_VERSION 1
+#define SAVE_FORMAT_VERSION 2
 
 const uint8_t *flash_target_contents =
     (const uint8_t *)(XIP_BASE + PIKO_SETTINGS_FLASH_OFFSET);
@@ -138,12 +140,13 @@ voice_t voice[NUM_VOICES];
 // ------------------------------------------------------------------ tracks
 struct track_t {
   uint8_t pattern_idx;
-  uint8_t rotate;
-  uint16_t trigger;  // resolved 16-bit pattern (MSB-first)
+  uint8_t phase;     // 0..63; multiples of 4 are the original 16-step rotation
+  uint16_t trigger;  // source 16-bit pattern (MSB-first)
 };
 track_t track[NUM_VOICES];
 uint8_t current_track = 0;
 uint8_t step = 0;
+uint8_t substep = 0;
 
 // ------------------------------------------------------------------ global fx
 uint16_t master_volume = MASTER_MAX;
@@ -175,17 +178,17 @@ spin_lock_t *state_lock;
 // =====================================================================
 // HELPERS
 // =====================================================================
-static inline uint16_t right_rotate(uint8_t shift, uint16_t value, uint8_t length) {
-  uint16_t mask = (uint16_t)((1u << length) - 1u);
-  shift %= length;
-  value &= mask;
-  return (uint16_t)(((value >> shift) | (value << (length - shift))) & mask);
-}
-
 static inline void recompute_track(uint8_t t) {
   uint8_t idx = track[t].pattern_idx;
   if (idx >= NUMPATTERNS) idx = NUMPATTERNS - 1;
-  track[t].trigger = right_rotate(track[t].rotate, drumpatterns[idx], NUM_STEPS);
+  track[t].trigger = drumpatterns[idx];
+}
+
+static inline bool track_triggers_at(uint8_t t, uint8_t phase) {
+  const uint8_t shifted_phase = (uint8_t)((phase - track[t].phase) & (NUM_PHASES - 1));
+  if (shifted_phase & (PHASES_PER_STEP - 1)) return false;
+  const uint8_t bit = (uint8_t)(NUM_STEPS - 1 - shifted_phase / PHASES_PER_STEP);
+  return (track[t].trigger >> bit) & 1u;
 }
 
 static inline void trigger_voice(uint8_t v) {
@@ -198,7 +201,7 @@ void param_set_bpm(uint16_t bpm) {
   if (bpm < BPM_MIN) bpm = BPM_MIN;
   if (bpm > BPM_MAX) bpm = BPM_MAX;
   bpm_set = bpm;
-  beat_thresh = (uint32_t)(STEP_IRQ_NUM / bpm);
+  beat_thresh = (uint32_t)(STEP_IRQ_NUM / bpm / PHASES_PER_STEP);
   if (beat_thresh == 0) beat_thresh = 1;
 }
 
@@ -250,6 +253,11 @@ static inline void render_audio_frame() {
 
   mix >>= 10;                                  // ~/1024 -> matches PikoBeats loudness
   mix = (mix * (int32_t)master_volume) >> 10;  // master 0..1024
+  if (master_volume == 0) {
+    filter_lpf_reset();
+    audio_now = 128;
+    return;
+  }
   if (mix > 127) mix = 127;
   if (mix < -127) mix = -127;
 
@@ -264,14 +272,19 @@ static inline void render_audio_frame() {
       a = 128 - ((128 - a) / ((distortion >> 4) + 1));
     }
   }
-  if (filter_fc <= LPF_MAX) a = filter_lpf((int32_t)a, (int32_t)filter_fc, filter_q);
+  if (filter_fc <= LPF_MAX) {
+    a = filter_lpf_one_pole((int32_t)a, filter_fc);
+  } else {
+    // Keep the one-pole state warm while bypassed to avoid a stale-state click on entry.
+    (void)filter_lpf_one_pole((int32_t)a, LPF_MAX);
+  }
 
   audio_now = a;
 }
 
 // =====================================================================
-// PWM INTERRUPT - step clock + sync-out kept from official; on beat onset we
-// advance one step and trigger every voice whose pattern fires (MSB-first).
+// PWM INTERRUPT - 64 timing phases per bar. Sync OUT remains one pulse per
+// original 16th-note step, while each track can trigger between those pulses.
 // =====================================================================
 void pwm_interrupt_handler() {
   pwm_clear_irq(pwm_gpio_to_slice_num(AUDIO_PIN));
@@ -290,26 +303,45 @@ void pwm_interrupt_handler() {
   }
 
   beat_counter++;
-  if ((!is_syncing && beat_counter >= beat_thresh) || btn_reset || soft_sync) {
+  if (beat_counter >= beat_thresh || btn_reset || soft_sync) {
+    const bool resync = soft_sync;
     soft_sync = false;
     beat_counter = 0;
-    beat_num_total++;
-    beat_led = 1 - beat_led;
+    bool on_step = false;
+    bool reset_step = false;
     if (btn_reset) {
       btn_reset = 0;
       step = 0;
-      beat_led = 1;
+      substep = 0;
       beat_num_total = 0;
-    } else {
+      on_step = true;
+      reset_step = true;
+    } else if (resync) {
       step = (uint8_t)((step + 1) & (NUM_STEPS - 1));
+      substep = 0;
+      on_step = true;
+    } else {
+      substep++;
+      if (substep == PHASES_PER_STEP) {
+        substep = 0;
+        step = (uint8_t)((step + 1) & (NUM_STEPS - 1));
+        on_step = true;
+      }
     }
-    gpio_put(LED_PIN, beat_led);
+    if (on_step) {
+      if (reset_step) {
+        beat_led = 1;
+      } else {
+        beat_num_total++;
+        beat_led = 1 - beat_led;
+      }
+      gpio_put(LED_PIN, beat_led);
+      output_trigger.Trigger();  // <<< SYNC OUT: one pulse per 16th note
+    }
 
-    output_trigger.Trigger();  // <<< SYNC OUT - unchanged
-
-    uint8_t bit = (uint8_t)(NUM_STEPS - 1 - step);  // MSB-first like PikoBeats
+    const uint8_t phase = (uint8_t)(step * PHASES_PER_STEP + substep);
     for (uint8_t v = 0; v < NUM_VOICES; v++) {
-      if ((track[v].trigger >> bit) & 1u) trigger_voice(v);
+      if (track_triggers_at(v, phase)) trigger_voice(v);
     }
   }
 
@@ -430,7 +462,7 @@ static void pack_save(uint8_t *save_data) {
     uint16_t b = SAVE_TRACKS + t * TRACK_STRIDE;
     save_data[b + TOFF_SAMPLE] = (uint8_t)voice[t].sample;
     save_data[b + TOFF_PATTERN] = track[t].pattern_idx;
-    save_data[b + TOFF_ROTATE] = track[t].rotate;
+    save_data[b + TOFF_PHASE] = track[t].phase;
     save_data[b + TOFF_LEVEL] = (uint8_t)(voice[t].level >> 2);
     save_data[b + TOFF_PITCH] = pitch_to_code(voice[t].sampleincrement);
   }
@@ -444,8 +476,8 @@ static void pack_save(uint8_t *save_data) {
 
 static bool unpack_load(const uint8_t *d) {
   if (!(d[SAVE_MAGIC + 0] == 'P' && d[SAVE_MAGIC + 1] == 'B' &&
-        d[SAVE_MAGIC + 2] == 'S' && d[SAVE_MAGIC + 3] == '1' &&
-        d[SAVE_FORMAT] == SAVE_FORMAT_VERSION &&
+         d[SAVE_MAGIC + 2] == 'S' && d[SAVE_MAGIC + 3] == '1' &&
+        (d[SAVE_FORMAT] == 1 || d[SAVE_FORMAT] == SAVE_FORMAT_VERSION) &&
         d[SAVE_CHECKSUM] == save_checksum(d))) {
     return false;
   }
@@ -460,7 +492,9 @@ static bool unpack_load(const uint8_t *d) {
     uint16_t b = SAVE_TRACKS + t * TRACK_STRIDE;
     voice[t].sample = count ? (d[b + TOFF_SAMPLE] % count) : 0;
     track[t].pattern_idx = (uint8_t)(d[b + TOFF_PATTERN] % NUMPATTERNS);
-    track[t].rotate = d[b + TOFF_ROTATE] & (NUM_STEPS - 1);
+    // Format v1 stored 16-step rotation; preserve it at the matching phase.
+    track[t].phase = d[SAVE_FORMAT] == 1 ? (uint8_t)((d[b + TOFF_PHASE] & 15u) * PHASES_PER_STEP)
+                                         : d[b + TOFF_PHASE] & (NUM_PHASES - 1);
     voice[t].level = (uint16_t)d[b + TOFF_LEVEL] << 2;
     if (voice[t].level > LEVEL_MAX) voice[t].level = LEVEL_MAX;
     voice[t].sampleincrement = pitch_from_code(d[b + TOFF_PITCH]);
@@ -489,7 +523,7 @@ int main(void) {
     voice[v].sampleincrement = PITCH_NATIVE;
     voice[v].isPlaying = false;
     track[v].pattern_idx = 0;
-    track[v].rotate = 0;
+    track[v].phase = 0;
     track[v].trigger = 0;
   }
   track[0].pattern_idx = 15;  // 0b1000100010001000 (Euclidean 4) - PikoBeats default
@@ -643,9 +677,9 @@ int main(void) {
       ledarray.SetBinary(ledarray_binary);
     } else {
       ledarray.Clear();
-      uint8_t bit = (uint8_t)(NUM_STEPS - 1 - step);
       for (uint8_t v = 0; v < NUM_VOICES; v++)
-        if ((track[v].trigger >> bit) & 1u) ledarray.Set(v, 600);
+        for (uint8_t s = 0; s < PHASES_PER_STEP; s++)
+          if (track_triggers_at(v, (uint8_t)(step * PHASES_PER_STEP + s))) ledarray.Set(v, 600);
     }
     ledarray.Update();
 
@@ -677,7 +711,7 @@ int main(void) {
       if (shift) {
         if (input_button[0].On()) {            // TONE page
           if (input_knob[0].Changed()) { master_volume = kmap(0, 0, MASTER_MAX); changed = true; }
-          if (input_knob[1].Changed()) { filter_fc = kmap(1, 0, LPF_MAX + 10); changed = true; }
+          if (input_knob[1].Changed()) { filter_fc = kmap(1, 0, LPF_MAX + 1); changed = true; }
           if (input_knob[2].Changed()) { distortion = kmap(2, 0, DISTORTION_MAX); changed = true; }
         } else if (input_button[1].On()) {     // CLOCK source
           if (input_knob[0].Changed()) {
@@ -726,11 +760,11 @@ int main(void) {
           current_track = i;
           if (input_knob[1].Changed()) {
             track[i].pattern_idx = (uint8_t)kmap(1, 0, NUMPATTERNS - 1);
-            track[i].rotate = 0;
+            track[i].phase = 0;
             recompute_track(i);
             changed = true;
           }
-          if (input_knob[2].Changed()) { track[i].rotate = (uint8_t)kmap(2, 0, NUM_STEPS - 1); recompute_track(i); changed = true; }
+          if (input_knob[2].Changed()) { track[i].phase = (uint8_t)kmap(2, 0, NUM_PHASES - 1); changed = true; }
           if (count && input_knob[0].Changed()) { voice[i].sample = (uint16_t)kmap(0, 0, count - 1); changed = true; }
         }
       }
