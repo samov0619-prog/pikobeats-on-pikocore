@@ -10,6 +10,12 @@ if(NOT PICO_SDK_PATH)
 	endif()
 endif()
 
+# The target hardware has 16 MiB flash. Keep the SDK linker limit and the
+# runtime bank capacity in agreement; pass 2097152 for a 2 MiB Pico build.
+if(NOT DEFINED PICO_FLASH_SIZE_BYTES)
+	set(PICO_FLASH_SIZE_BYTES 16777216 CACHE STRING "Target flash size in bytes")
+endif()
+
 include(pico_sdk_import.cmake)
 
 project(pikocore C CXX ASM)
