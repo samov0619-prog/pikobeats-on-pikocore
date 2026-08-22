@@ -28,6 +28,7 @@
 //   SHIFT + button0 : knob0 = master vol   knob1 = LPF cutoff   knob2 = distortion
 //   SHIFT + button1 : knob0 = clock source (internal / MIDI-in)
 //   SHIFT + button4 : knob1 = room/stadium reverb (dry -> fully wet)
+//   SHIFT + button5 : knob1 = quarter-note delay (short -> long/wet)
 //   SHIFT + button7 (hold ~1s) : save everything to flash  (auto-loaded on boot)
 //   LEDs: each LED i lights when track i triggers on the current step.
 
@@ -103,6 +104,7 @@ static constexpr uint64_t STEP_IRQ_NUM = (uint64_t)PWM_IRQ_HZ * 15ull;  // 16th 
 #define SAVE_DIST 4      // 1 byte
 #define SAVE_CLOCKMODE 5 // 1 byte
 #define SAVE_REVERB 6    // 1 byte
+#define SAVE_DELAY 7     // 1 byte
 #define SAVE_TRACKS 16   // 8 * 5 = 40 -> 16..55
 #define TRACK_STRIDE 5
 #define TOFF_SAMPLE 0
@@ -157,6 +159,7 @@ uint8_t filter_fc = LPF_MAX + 10;  // > LPF_MAX => bypassed
 uint8_t filter_q = 0;
 uint8_t distortion = 0;
 uint8_t reverb_amount = 0;
+uint8_t delay_amount = 0;
 
 // Three mutually different delays prevent a single metallic echo. The 250 Hz
 // low-cut keeps kick and sub out of the feedback path.
@@ -168,6 +171,10 @@ int16_t reverb_b[REVERB_DELAY_B] = {};
 int16_t reverb_c[REVERB_DELAY_C] = {};
 uint16_t reverb_a_pos = 0, reverb_b_pos = 0, reverb_c_pos = 0;
 int32_t reverb_low_state = 0;
+static constexpr uint16_t DELAY_BUFFER_SIZE = 30000;
+int16_t delay_buffer[DELAY_BUFFER_SIZE] = {};
+uint16_t delay_pos = 0;
+int32_t delay_low_state = 0;
 
 // ------------------------------------------------------------------ transport
 uint16_t bpm_set = 120;
@@ -212,10 +219,9 @@ static inline int16_t clamp_i16(int32_t value) {
   return (int16_t)value;
 }
 
-static inline uint8_t render_reverb(uint8_t input) {
-  const int32_t dry = (int32_t)input - 128;
-  reverb_low_state += ((dry - reverb_low_state) * 26) >> 8;  // ~250 Hz low-pass
-  const int32_t send = dry - reverb_low_state;
+static inline int32_t render_reverb_wet(int32_t input) {
+  reverb_low_state += ((input - reverb_low_state) * 26) >> 8;  // ~250 Hz low-pass
+  const int32_t send = input - reverb_low_state;
   const int32_t feedback = 96 + ((int32_t)reverb_amount * 120 >> 8);
 
   const int32_t tap_a = reverb_a[reverb_a_pos];
@@ -228,11 +234,20 @@ static inline uint8_t render_reverb(uint8_t input) {
   if (++reverb_b_pos == REVERB_DELAY_B) reverb_b_pos = 0;
   if (++reverb_c_pos == REVERB_DELAY_C) reverb_c_pos = 0;
 
-  const int32_t wet = (tap_a + tap_b + tap_c) / 3;
-  int32_t output = dry + (((wet - dry) * reverb_amount) >> 8);
-  if (output > 127) output = 127;
-  if (output < -127) output = -127;
-  return (uint8_t)(128 + output);
+  return ((tap_a + tap_b + tap_c) / 3 * reverb_amount) >> 8;
+}
+
+static inline int32_t render_delay_wet(int32_t input) {
+  delay_low_state += ((input - delay_low_state) * 26) >> 8;  // ~250 Hz low-pass
+  const int32_t send = input - delay_low_state;
+  uint32_t samples = ((uint32_t)PWM_IRQ_HZ / AUDIO_DIV) * 60u / bpm_set;
+  if (samples >= DELAY_BUFFER_SIZE) samples = DELAY_BUFFER_SIZE - 1;
+  const uint16_t read_pos = (uint16_t)((delay_pos + DELAY_BUFFER_SIZE - samples) % DELAY_BUFFER_SIZE);
+  const int32_t tap = delay_buffer[read_pos];
+  const int32_t feedback = 64 + ((int32_t)delay_amount * 152 >> 8);
+  delay_buffer[delay_pos] = clamp_i16(send + ((tap * feedback) >> 8));
+  if (++delay_pos == DELAY_BUFFER_SIZE) delay_pos = 0;
+  return (tap * delay_amount) >> 8;
 }
 
 static inline void trigger_voice(uint8_t v) {
@@ -279,6 +294,7 @@ static inline uint32_t kmap(uint8_t ki, uint32_t lo, uint32_t hi) {
 static inline void render_audio_frame() {
   const uint32_t count = piko_audio_sample_count();
   int32_t mix = 0;
+  int32_t fx_send = 0;
 
   for (uint8_t v = 0; v < NUM_VOICES; v++) {
     if (!voice[v].isPlaying) continue;
@@ -291,12 +307,16 @@ static inline void render_audio_frame() {
     int32_t s1 = (int32_t)piko_raw_val(s, idx + 1) - 128;
     int32_t frac = (int32_t)(voice[v].sampleindex & 0x0fff);
     int32_t interp = s0 + (((s1 - s0) * frac) >> 12);
-    mix += interp * (int32_t)voice[v].level;                // level 0..1000
+    const int32_t contribution = interp * (int32_t)voice[v].level;
+    mix += contribution;
+    if (v == current_track) fx_send += contribution;
     voice[v].sampleindex += voice[v].sampleincrement;
   }
 
   mix >>= 10;                                  // ~/1024 -> matches PikoBeats loudness
+  fx_send >>= 10;
   mix = (mix * (int32_t)master_volume) >> 10;  // master 0..1024
+  fx_send = (fx_send * (int32_t)master_volume) >> 10;
   if (master_volume == 0) {
     filter_lpf_reset();
     audio_now = 128;
@@ -331,9 +351,13 @@ static inline void render_audio_frame() {
     (void)filter_lpf_fat((int32_t)a, LPF_MAX);
   }
 
-  a = render_reverb(a);
+  int32_t output = (int32_t)a - 128;
+  output += render_reverb_wet(fx_send);
+  output += render_delay_wet(fx_send);
+  if (output > 127) output = 127;
+  if (output < -127) output = -127;
 
-  audio_now = a;
+  audio_now = (uint8_t)(128 + output);
 }
 
 // =====================================================================
@@ -513,6 +537,7 @@ static void pack_save(uint8_t *save_data) {
   save_data[SAVE_DIST] = distortion;
   save_data[SAVE_CLOCKMODE] = clock_input_ittybittymidi ? CLOCK_INPUT_MIDI : CLOCK_INPUT_CLOCK;
   save_data[SAVE_REVERB] = reverb_amount;
+  save_data[SAVE_DELAY] = delay_amount;
   for (uint8_t t = 0; t < NUM_VOICES; t++) {
     uint16_t b = SAVE_TRACKS + t * TRACK_STRIDE;
     save_data[b + TOFF_SAMPLE] = (uint8_t)voice[t].sample;
@@ -543,6 +568,7 @@ static bool unpack_load(const uint8_t *d) {
   distortion = d[SAVE_DIST] > DISTORTION_MAX ? DISTORTION_MAX : d[SAVE_DIST];
   clock_input_ittybittymidi = (d[SAVE_CLOCKMODE] == CLOCK_INPUT_MIDI);
   reverb_amount = d[SAVE_REVERB];
+  delay_amount = d[SAVE_DELAY];
   uint32_t count = piko_audio_sample_count();
   for (uint8_t t = 0; t < NUM_VOICES; t++) {
     uint16_t b = SAVE_TRACKS + t * TRACK_STRIDE;
@@ -755,6 +781,7 @@ int main(void) {
         if (input_button[0].On()) ctx = 0x101;
         else if (input_button[1].On()) ctx = 0x102;
         else if (input_button[4].On()) ctx = 0x104;
+        else if (input_button[5].On()) ctx = 0x105;
         else if (input_button[7].On()) ctx = 0x107;
         else ctx = 0x100;
       }
@@ -781,6 +808,8 @@ int main(void) {
           }
         } else if (input_button[4].On()) {     // REVERB page
           if (input_knob[1].Changed()) { reverb_amount = (uint8_t)kmap(1, 0, 255); changed = true; }
+        } else if (input_button[5].On()) {     // DELAY page
+          if (input_knob[1].Changed()) { delay_amount = (uint8_t)kmap(1, 0, 255); changed = true; }
         } else if (input_button[7].On()) {     // SAVE (hold)
           if (!save_button_was_held) {
             save_started_at = get_absolute_time();
