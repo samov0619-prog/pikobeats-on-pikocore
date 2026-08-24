@@ -29,6 +29,7 @@
 //   SHIFT + button1 : knob0 = clock source (internal / MIDI-in)
 //   SHIFT + button4 : knob1 = room/stadium reverb (dry -> fully wet)
 //   SHIFT + button5 : knob1 = quarter-note delay (short -> long/wet)
+//   SHIFT + button6 (hold ~1s) : reset all settings and erase the saved session
 //   SHIFT + button7 (hold ~1s) : save everything to flash  (auto-loaded on boot)
 //   LEDs: each LED i lights when track i triggers on the current step.
 
@@ -687,6 +688,10 @@ int main(void) {
   bool save_button_was_held = false;
   bool save_completed_for_press = false;
   bool save_pending = false;
+  absolute_time_t reset_started_at;
+  bool reset_button_was_held = false;
+  bool reset_completed_for_press = false;
+  bool reset_settings_pending = false;
   RunningAverage ra;
   ra.Init(5);
 
@@ -699,6 +704,34 @@ int main(void) {
     uint32_t ints = piko_flash_write_begin();
     flash_range_erase(PIKO_SETTINGS_FLASH_OFFSET, FLASH_SECTOR_SIZE);
     flash_range_program(PIKO_SETTINGS_FLASH_OFFSET, save_data, FLASH_PAGE_SIZE);
+    piko_flash_write_end(ints);
+  };
+  auto reset_settings = [&]() {
+    const uint32_t count = piko_audio_sample_count();
+    param_set_bpm(120);
+    master_volume = MASTER_MAX;
+    filter_fc = LPF_MAX + 10;
+    filter_q = 0;
+    distortion = 0;
+    reverb_amount = 0;
+    delay_amount = 0;
+    clock_input_ittybittymidi = CLOCK_INPUT_CLOCK;
+    reset_clock_input_state();
+    current_track = 0;
+    for (uint8_t v = 0; v < NUM_VOICES; v++) {
+      voice[v].sample = count ? (v % count) : 0;
+      voice[v].level = 250;
+      voice[v].sampleindex = 0;
+      voice[v].sampleincrement = PITCH_NATIVE;
+      voice[v].isPlaying = false;
+      track[v].pattern_idx = v == 0 ? 15 : 0;
+      track[v].phase = 0;
+      recompute_track(v);
+    }
+  };
+  auto erase_settings = [&]() {
+    uint32_t ints = piko_flash_write_begin();
+    flash_range_erase(PIKO_SETTINGS_FLASH_OFFSET, FLASH_SECTOR_SIZE);
     piko_flash_write_end(ints);
   };
 
@@ -717,6 +750,10 @@ int main(void) {
     if (save_pending && !piko_audio_bank_mutating()) {
       save_settings();
       save_pending = false;
+    }
+    if (reset_settings_pending && !piko_audio_bank_mutating()) {
+      erase_settings();
+      reset_settings_pending = false;
     }
     if (clock_ms == 100) {
       const uint32_t interrupt_state = spin_lock_blocking(state_lock);
@@ -810,6 +847,19 @@ int main(void) {
           if (input_knob[1].Changed()) { reverb_amount = (uint8_t)kmap(1, 0, 255); changed = true; }
         } else if (input_button[5].On()) {     // DELAY page
           if (input_knob[1].Changed()) { delay_amount = (uint8_t)kmap(1, 0, 255); changed = true; }
+        } else if (input_button[6].On()) {     // RESET settings
+          if (!reset_button_was_held) {
+            reset_started_at = get_absolute_time();
+            reset_button_was_held = true;
+            reset_completed_for_press = false;
+          } else if (!reset_completed_for_press &&
+                     absolute_time_diff_us(reset_started_at, get_absolute_time()) >= 1000000) {
+            reset_settings();
+            reset_settings_pending = true;
+            reset_completed_for_press = true;
+            ledarray_binary = 0xff;
+            ledarray_binary_debounce = 16000;
+          }
         } else if (input_button[7].On()) {     // SAVE (hold)
           if (!save_button_was_held) {
             save_started_at = get_absolute_time();
@@ -838,6 +888,10 @@ int main(void) {
         if (!input_button[7].On()) {
           save_button_was_held = false;
           save_completed_for_press = false;
+        }
+        if (!input_button[6].On()) {
+          reset_button_was_held = false;
+          reset_completed_for_press = false;
         }
       } else {
         save_button_was_held = false;
