@@ -98,6 +98,7 @@ static constexpr uint32_t PWM_IRQ_HZ = 988047u;
 static constexpr uint32_t AUDIO_DIV = 41u;
 static constexpr uint64_t STEP_IRQ_NUM = (uint64_t)PWM_IRQ_HZ * 15ull;  // 16th = *60/4
 static constexpr int64_t SHIFT_DOUBLE_TAP_US = 500000;
+static constexpr uint8_t FX_SEND_DEAD_ZONE = 8;
 
 // ------------------------------------------------------------------ flash map
 #define SAVE_BPM 0       // 2 bytes
@@ -303,6 +304,10 @@ static inline uint32_t kmap(uint8_t ki, uint32_t lo, uint32_t hi) {
   if (vmax == 0) return lo;
   if (v > vmax) v = vmax;
   return lo + v * (hi - lo) / vmax;
+}
+
+static inline uint8_t normalize_fx_send(uint8_t amount) {
+  return amount <= FX_SEND_DEAD_ZONE ? 0 : amount;
 }
 
 // =====================================================================
@@ -602,8 +607,8 @@ static bool unpack_load(const uint8_t *d) {
     voice[t].level = (uint16_t)d[b + TOFF_LEVEL] << 2;
     if (voice[t].level > LEVEL_MAX) voice[t].level = LEVEL_MAX;
     voice[t].sampleincrement = pitch_from_code(d[b + TOFF_PITCH]);
-    track[t].reverb_amount = reverb_amount;
-    track[t].delay_amount = delay_amount;
+    track[t].reverb_amount = normalize_fx_send(reverb_amount);
+    track[t].delay_amount = normalize_fx_send(delay_amount);
     recompute_track(t);
   }
   return true;
@@ -905,14 +910,14 @@ int main(void) {
           ledarray_binary = track[current_track].reverb_amount;
           ledarray_binary_debounce = 32;
           if (input_knob[1].Changed()) {
-            track[current_track].reverb_amount = (uint8_t)kmap(1, 0, 255);
+            track[current_track].reverb_amount = normalize_fx_send((uint8_t)kmap(1, 0, 255));
             changed = true;
           }
         } else if (per_track_fx_mode && input_button[5].On()) {  // DELAY page
           ledarray_binary = track[current_track].delay_amount;
           ledarray_binary_debounce = 32;
           if (input_knob[1].Changed()) {
-            track[current_track].delay_amount = (uint8_t)kmap(1, 0, 255);
+            track[current_track].delay_amount = normalize_fx_send((uint8_t)kmap(1, 0, 255));
             changed = true;
           }
         } else if (input_button[6].On()) {     // RESET settings
