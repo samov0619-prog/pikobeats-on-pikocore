@@ -357,6 +357,8 @@ static inline void render_audio_frame() {
     audio_now = 128;
     return;
   }
+  mix += render_reverb_wet(reverb_send);
+  mix += render_delay_wet(delay_send);
   if (mix > 127) mix = 127;
   if (mix < -127) mix = -127;
 
@@ -387,8 +389,6 @@ static inline void render_audio_frame() {
   }
 
   int32_t output = (int32_t)a - 128;
-  output += render_reverb_wet(reverb_send);
-  output += render_delay_wet(delay_send);
   if (output > 127) output = 127;
   if (output < -127) output = -127;
 

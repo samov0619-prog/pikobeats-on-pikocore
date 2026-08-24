@@ -44,6 +44,31 @@ pikocore: USB-банк сэмплов, Sync IN/OUT, MIDI, фильтр, distorti
 4. Обновить документацию после появления слотов: карту управления, формат
    сохранения и процедуру восстановления сессий.
 
+## Текущий FX State
+
+Reverb и delay теперь используют индивидуальные sends каждого `track_t` в
+один общий FX-bus. Target track выбирается обычной track-кнопкой; reverb и
+delay редактируются через короткий SHIFT, затем второй удерживаемый SHIFT с
+`button4` или `button5`. Это устраняет конфликт page-кнопок с выбором track.
+Значения send `0..8` нормализуются в ноль.
+
+На реальном устройстве проверены выбор target track, reverb, delay и затухание
+хвостов. Fixed-point residual в low-cut и feedback buffers устраняется
+dead-zone `±9` и `±8` соответственно. Full reset (`SHIFT + button6`, удержание
+~1 с) очищает settings, FX state и сохранённую session, не трогая банк сэмплов.
+Wet-return теперь проходит через глобальные distortion и LPF вместе с dry mix;
+эта часть прошла только короткое слуховое тестирование.
+
+Per-track sends пока не сохраняются: session format остаётся v2 и после
+загрузки переносит старый общий FX amount на все track runtime states. Следующая
+задача:
+
+1. Добавить в session format v3 отдельную область per-track reverb/delay sends
+   без миграции старых session.
+2. Проверить на реальной плате save, restart и load всех sends.
+3. После проверки сохранить UF2 и создать отдельный commit до изменения
+   характера reverb или distortion.
+
 ## Ограничения и риски
 
 - На плате без кнопки USR на GPIO 24 недоступны SHIFT-функции.
