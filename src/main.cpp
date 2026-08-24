@@ -26,6 +26,7 @@
 //   Hold SHIFT (USR/GPIO24):
 //       knob0 = BPM (LED readout)  knob1 = pitch(cur trk)  knob2 = level(cur trk)
 //   SHIFT + button0 : knob0 = master vol   knob1 = LPF cutoff   knob2 = distortion
+//   tap SHIFT, then hold SHIFT + button0 : knob2 = global FAT macro
 //   SHIFT + button1 : knob0 = clock source (internal / MIDI-in)
 //   tap SHIFT, then hold SHIFT + button4 : knob1 = selected track reverb send
 //   tap SHIFT, then hold SHIFT + button5 : knob1 = selected track delay send
@@ -166,6 +167,7 @@ uint16_t master_volume = MASTER_MAX;
 uint8_t filter_fc = LPF_MAX + 10;  // > LPF_MAX => bypassed
 uint8_t filter_q = 0;
 uint8_t distortion = 0;
+uint8_t distortion_fat = 0;
 uint8_t reverb_amount = 0;
 uint8_t delay_amount = 0;
 
@@ -375,7 +377,9 @@ static inline void render_audio_frame() {
 
   if (distortion > 0) {
     // Drive the centered mix into a symmetric hard clip for usable saturation.
-    int32_t driven = ((int32_t)a - 128) * (256 + (int32_t)distortion * 64);
+    const int32_t fat_drive = ((int32_t)distortion_fat * 4096) / (distortion_fat + 64);
+    const int32_t drive = 256 + (int32_t)distortion * 64 + fat_drive;
+    int32_t driven = ((int32_t)a - 128) * drive;
     driven >>= 8;
     if (driven > 127) driven = 127;
     if (driven < -127) driven = -127;
@@ -389,6 +393,10 @@ static inline void render_audio_frame() {
   }
 
   int32_t output = (int32_t)a - 128;
+  if (distortion > 0 && distortion_fat > 0) {
+    // Mild post-FX makeup keeps maximum FAT from sounding quieter than FAT zero.
+    output = (output * (256 + ((int32_t)distortion_fat * 32 / 255))) >> 8;
+  }
   if (output > 127) output = 127;
   if (output < -127) output = -127;
 
@@ -755,6 +763,7 @@ int main(void) {
     filter_fc = LPF_MAX + 10;
     filter_q = 0;
     distortion = 0;
+    distortion_fat = 0;
     reverb_amount = 0;
     delay_amount = 0;
     reset_fx_buffers();
@@ -886,7 +895,8 @@ int main(void) {
         if (input_button[i].On()) held = i;
       uint16_t ctx = held >= 0 ? (uint16_t)held : 0x1ff;
       if (shift) {
-        if (input_button[0].On()) ctx = 0x101;
+        if (per_track_fx_mode && input_button[0].On()) ctx = 0x200;
+        else if (input_button[0].On()) ctx = 0x101;
         else if (input_button[1].On()) ctx = 0x102;
         else if (per_track_fx_mode && input_button[4].On()) ctx = 0x204;
         else if (per_track_fx_mode && input_button[5].On()) ctx = 0x205;
@@ -901,7 +911,11 @@ int main(void) {
       const uint32_t interrupt_state = spin_lock_blocking(state_lock);
 
       if (shift) {
-        if (input_button[0].On()) {            // TONE page
+        if (per_track_fx_mode && input_button[0].On()) {  // FAT page
+          ledarray_binary = distortion_fat;
+          ledarray_binary_debounce = 32;
+          if (input_knob[2].Changed()) { distortion_fat = (uint8_t)kmap(2, 0, 255); changed = true; }
+        } else if (input_button[0].On()) {     // TONE page
           if (input_knob[0].Changed()) { master_volume = kmap(0, 0, MASTER_MAX); changed = true; }
           if (input_knob[1].Changed()) { filter_fc = kmap(1, 0, LPF_MAX + 1); changed = true; }
           if (input_knob[2].Changed()) { distortion = kmap(2, 0, DISTORTION_MAX); changed = true; }

@@ -91,6 +91,12 @@ feedback фиксирован, а amount управляет только уро�
 присоединяется к dry mix до глобальных distortion и LPF, поэтому saturation
 одинаково обрабатывает удары и FX tails.
 
+Обычный distortion задаёт базовый hard drive. Global FAT доступен через
+double-SHIFT + `button0` + B: при включённом distortion он добавляет drive по
+мягкой насыщающейся curve и лёгкий post-FX makeup до `1.125x`. Makeup стоит
+после LPF и не изменяет FX sends или feedback. При distortion = 0 FAT полностью
+обходится, сохраняя чистый сигнал.
+
 Low-cut FX path работает в fixed point с коэффициентом `26/256`. Остатки
 `-9..9` в его accumulator обнуляются, так как иначе они не уменьшаются при
 целочисленном сдвиге и постоянно подпитывают feedback. При записи в feedback
@@ -99,9 +105,9 @@ buffers остатки `-8..8` также обнуляются. Эти две з
 delay без полного reset.
 
 `SHIFT + button6` очищает settings и FX-buffers, но банк сэмплов не трогает.
-Per-track sends пока являются runtime state: session format v2 сохраняет только
-прежние общие FX amounts. Формат и UI сохранения per-track sends нужны отдельным
-следующим изменением.
+Per-track sends и FAT пока являются runtime state: session format v2 сохраняет
+только прежние общие FX amounts. Формат и UI сохранения новых состояний нужны
+отдельным следующим изменением.
 
 После проверки gate следующий отдельный эксперимент может изменить порядок:
 

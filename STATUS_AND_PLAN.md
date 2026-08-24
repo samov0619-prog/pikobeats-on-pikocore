@@ -58,13 +58,16 @@ dead-zone `±9` и `±8` соответственно. Full reset (`SHIFT + butt
 ~1 с) очищает settings, FX state и сохранённую session, не трогая банк сэмплов.
 Wet-return теперь проходит через глобальные distortion и LPF вместе с dry mix;
 эта часть прошла только короткое слуховое тестирование.
+Global FAT (`double-SHIFT + button0 + B`) добавляет drive к включённому
+distortion по мягкой curve и лёгкий post-FX makeup. FAT проверен на устройстве,
+но пока не сохраняется.
 
 Per-track sends пока не сохраняются: session format остаётся v2 и после
 загрузки переносит старый общий FX amount на все track runtime states. Следующая
 задача:
 
 1. Добавить в session format v3 отдельную область per-track reverb/delay sends
-   без миграции старых session.
+   и global FAT без миграции старых session.
 2. Проверить на реальной плате save, restart и load всех sends.
 3. После проверки сохранить UF2 и создать отдельный commit до изменения
    характера reverb или distortion.
