@@ -27,8 +27,8 @@
 //       knob0 = BPM (LED readout)  knob1 = pitch(cur trk)  knob2 = level(cur trk)
 //   SHIFT + button0 : knob0 = master vol   knob1 = LPF cutoff   knob2 = distortion
 //   SHIFT + button1 : knob0 = clock source (internal / MIDI-in)
-//   SHIFT + button4 : knob1 = room/stadium reverb (dry -> fully wet)
-//   SHIFT + button5 : knob1 = quarter-note delay (short -> long/wet)
+//   tap SHIFT, then hold SHIFT + button4 : knob1 = selected track reverb send
+//   tap SHIFT, then hold SHIFT + button5 : knob1 = selected track delay send
 //   SHIFT + button6 (hold ~1s) : reset all settings and erase the saved session
 //   SHIFT + button7 (hold ~1s) : save everything to flash  (auto-loaded on boot)
 //   LEDs: each LED i lights when track i triggers on the current step.
@@ -97,6 +97,7 @@
 static constexpr uint32_t PWM_IRQ_HZ = 988047u;
 static constexpr uint32_t AUDIO_DIV = 41u;
 static constexpr uint64_t STEP_IRQ_NUM = (uint64_t)PWM_IRQ_HZ * 15ull;  // 16th = *60/4
+static constexpr int64_t SHIFT_DOUBLE_TAP_US = 500000;
 
 // ------------------------------------------------------------------ flash map
 #define SAVE_BPM 0       // 2 bytes
@@ -148,6 +149,9 @@ struct track_t {
   uint8_t pattern_idx;
   uint8_t phase;     // 0..63; multiples of 4 are the original 16-step rotation
   uint16_t trigger;  // source 16-bit pattern (MSB-first)
+  // Per-track sends for the shared FX bus. Session persistence is tested separately.
+  uint8_t reverb_amount;
+  uint8_t delay_amount;
 };
 track_t track[NUM_VOICES];
 uint8_t current_track = 0;
@@ -167,15 +171,28 @@ uint8_t delay_amount = 0;
 static constexpr uint16_t REVERB_DELAY_A = 2053;
 static constexpr uint16_t REVERB_DELAY_B = 2741;
 static constexpr uint16_t REVERB_DELAY_C = 3511;
+static constexpr int32_t REVERB_FEEDBACK = 160;
 int16_t reverb_a[REVERB_DELAY_A] = {};
 int16_t reverb_b[REVERB_DELAY_B] = {};
 int16_t reverb_c[REVERB_DELAY_C] = {};
 uint16_t reverb_a_pos = 0, reverb_b_pos = 0, reverb_c_pos = 0;
 int32_t reverb_low_state = 0;
 static constexpr uint16_t DELAY_BUFFER_SIZE = 30000;
+static constexpr int32_t DELAY_FEEDBACK = 140;
 int16_t delay_buffer[DELAY_BUFFER_SIZE] = {};
 uint16_t delay_pos = 0;
 int32_t delay_low_state = 0;
+
+static void reset_fx_buffers() {
+  for (uint16_t i = 0; i < REVERB_DELAY_A; i++) reverb_a[i] = 0;
+  for (uint16_t i = 0; i < REVERB_DELAY_B; i++) reverb_b[i] = 0;
+  for (uint16_t i = 0; i < REVERB_DELAY_C; i++) reverb_c[i] = 0;
+  for (uint16_t i = 0; i < DELAY_BUFFER_SIZE; i++) delay_buffer[i] = 0;
+  reverb_a_pos = reverb_b_pos = reverb_c_pos = 0;
+  delay_pos = 0;
+  reverb_low_state = 0;
+  delay_low_state = 0;
+}
 
 // ------------------------------------------------------------------ transport
 uint16_t bpm_set = 120;
@@ -223,7 +240,7 @@ static inline int16_t clamp_i16(int32_t value) {
 static inline int32_t render_reverb_wet(int32_t input) {
   reverb_low_state += ((input - reverb_low_state) * 26) >> 8;  // ~250 Hz low-pass
   const int32_t send = input - reverb_low_state;
-  const int32_t feedback = 96 + ((int32_t)reverb_amount * 120 >> 8);
+  const int32_t feedback = REVERB_FEEDBACK;
 
   const int32_t tap_a = reverb_a[reverb_a_pos];
   const int32_t tap_b = reverb_b[reverb_b_pos];
@@ -235,7 +252,7 @@ static inline int32_t render_reverb_wet(int32_t input) {
   if (++reverb_b_pos == REVERB_DELAY_B) reverb_b_pos = 0;
   if (++reverb_c_pos == REVERB_DELAY_C) reverb_c_pos = 0;
 
-  return ((tap_a + tap_b + tap_c) / 3 * reverb_amount) >> 8;
+  return (tap_a + tap_b + tap_c) / 3;
 }
 
 static inline int32_t render_delay_wet(int32_t input) {
@@ -245,10 +262,10 @@ static inline int32_t render_delay_wet(int32_t input) {
   if (samples >= DELAY_BUFFER_SIZE) samples = DELAY_BUFFER_SIZE - 1;
   const uint16_t read_pos = (uint16_t)((delay_pos + DELAY_BUFFER_SIZE - samples) % DELAY_BUFFER_SIZE);
   const int32_t tap = delay_buffer[read_pos];
-  const int32_t feedback = 64 + ((int32_t)delay_amount * 152 >> 8);
+  const int32_t feedback = DELAY_FEEDBACK;
   delay_buffer[delay_pos] = clamp_i16(send + ((tap * feedback) >> 8));
   if (++delay_pos == DELAY_BUFFER_SIZE) delay_pos = 0;
-  return (tap * delay_amount) >> 8;
+  return tap;
 }
 
 static inline void trigger_voice(uint8_t v) {
@@ -295,7 +312,8 @@ static inline uint32_t kmap(uint8_t ki, uint32_t lo, uint32_t hi) {
 static inline void render_audio_frame() {
   const uint32_t count = piko_audio_sample_count();
   int32_t mix = 0;
-  int32_t fx_send = 0;
+  int32_t reverb_send = 0;
+  int32_t delay_send = 0;
 
   for (uint8_t v = 0; v < NUM_VOICES; v++) {
     if (!voice[v].isPlaying) continue;
@@ -310,14 +328,17 @@ static inline void render_audio_frame() {
     int32_t interp = s0 + (((s1 - s0) * frac) >> 12);
     const int32_t contribution = interp * (int32_t)voice[v].level;
     mix += contribution;
-    if (v == current_track) fx_send += contribution;
+    reverb_send += (contribution * track[v].reverb_amount) >> 8;
+    delay_send += (contribution * track[v].delay_amount) >> 8;
     voice[v].sampleindex += voice[v].sampleincrement;
   }
 
   mix >>= 10;                                  // ~/1024 -> matches PikoBeats loudness
-  fx_send >>= 10;
+  reverb_send >>= 10;
+  delay_send >>= 10;
   mix = (mix * (int32_t)master_volume) >> 10;  // master 0..1024
-  fx_send = (fx_send * (int32_t)master_volume) >> 10;
+  reverb_send = (reverb_send * (int32_t)master_volume) >> 10;
+  delay_send = (delay_send * (int32_t)master_volume) >> 10;
   if (master_volume == 0) {
     filter_lpf_reset();
     audio_now = 128;
@@ -353,8 +374,8 @@ static inline void render_audio_frame() {
   }
 
   int32_t output = (int32_t)a - 128;
-  output += render_reverb_wet(fx_send);
-  output += render_delay_wet(fx_send);
+  output += render_reverb_wet(reverb_send);
+  output += render_delay_wet(delay_send);
   if (output > 127) output = 127;
   if (output < -127) output = -127;
 
@@ -581,6 +602,8 @@ static bool unpack_load(const uint8_t *d) {
     voice[t].level = (uint16_t)d[b + TOFF_LEVEL] << 2;
     if (voice[t].level > LEVEL_MAX) voice[t].level = LEVEL_MAX;
     voice[t].sampleincrement = pitch_from_code(d[b + TOFF_PITCH]);
+    track[t].reverb_amount = reverb_amount;
+    track[t].delay_amount = delay_amount;
     recompute_track(t);
   }
   return true;
@@ -608,6 +631,8 @@ int main(void) {
     track[v].pattern_idx = 0;
     track[v].phase = 0;
     track[v].trigger = 0;
+    track[v].reverb_amount = 0;
+    track[v].delay_amount = 0;
   }
   track[0].pattern_idx = 15;  // 0b1000100010001000 (Euclidean 4) - PikoBeats default
   for (uint8_t v = 0; v < NUM_VOICES; v++) recompute_track(v);
@@ -684,6 +709,10 @@ int main(void) {
   uint32_t ledarray_binary_debounce = 0;
   uint8_t ledarray_binary = 0;
   uint16_t shift_ctx_last = 0xffff;
+  absolute_time_t shift_tap_started_at;
+  absolute_time_t shift_tap_released_at;
+  bool shift_tap_armed = false;
+  bool per_track_fx_mode = false;
   absolute_time_t save_started_at;
   bool save_button_was_held = false;
   bool save_completed_for_press = false;
@@ -715,6 +744,7 @@ int main(void) {
     distortion = 0;
     reverb_amount = 0;
     delay_amount = 0;
+    reset_fx_buffers();
     clock_input_ittybittymidi = CLOCK_INPUT_CLOCK;
     reset_clock_input_state();
     current_track = 0;
@@ -726,6 +756,8 @@ int main(void) {
       voice[v].isPlaying = false;
       track[v].pattern_idx = v == 0 ? 15 : 0;
       track[v].phase = 0;
+      track[v].reverb_amount = 0;
+      track[v].delay_amount = 0;
       recompute_track(v);
     }
   };
@@ -809,6 +841,32 @@ int main(void) {
       for (uint8_t k = 0; k < NUM_KNOBS; k++) input_knob[k].Read();
 
       bool shift = input_shift.On();
+      const absolute_time_t now = get_absolute_time();
+      if (input_shift.Rising()) {
+        if (shift_tap_armed &&
+            absolute_time_diff_us(shift_tap_released_at, now) <= SHIFT_DOUBLE_TAP_US) {
+          per_track_fx_mode = true;
+          shift_tap_armed = false;
+        } else {
+          per_track_fx_mode = false;
+          shift_tap_armed = false;
+          shift_tap_started_at = now;
+        }
+      }
+      if (input_shift.Falling()) {
+        if (per_track_fx_mode) {
+          per_track_fx_mode = false;
+        } else if (absolute_time_diff_us(shift_tap_started_at, now) <= SHIFT_DOUBLE_TAP_US) {
+          shift_tap_released_at = now;
+          shift_tap_armed = true;
+        } else {
+          shift_tap_armed = false;
+        }
+      }
+      if (shift_tap_armed &&
+          absolute_time_diff_us(shift_tap_released_at, now) > SHIFT_DOUBLE_TAP_US) {
+        shift_tap_armed = false;
+      }
       // pot-relock on context change (mirrors PikoBeats lockpots)
       int held = -1;
       for (uint8_t i = 0; i < NUM_BUTTONS; i++)
@@ -817,8 +875,8 @@ int main(void) {
       if (shift) {
         if (input_button[0].On()) ctx = 0x101;
         else if (input_button[1].On()) ctx = 0x102;
-        else if (input_button[4].On()) ctx = 0x104;
-        else if (input_button[5].On()) ctx = 0x105;
+        else if (per_track_fx_mode && input_button[4].On()) ctx = 0x204;
+        else if (per_track_fx_mode && input_button[5].On()) ctx = 0x205;
         else if (input_button[7].On()) ctx = 0x107;
         else ctx = 0x100;
       }
@@ -843,10 +901,20 @@ int main(void) {
               changed = true;
             }
           }
-        } else if (input_button[4].On()) {     // REVERB page
-          if (input_knob[1].Changed()) { reverb_amount = (uint8_t)kmap(1, 0, 255); changed = true; }
-        } else if (input_button[5].On()) {     // DELAY page
-          if (input_knob[1].Changed()) { delay_amount = (uint8_t)kmap(1, 0, 255); changed = true; }
+        } else if (per_track_fx_mode && input_button[4].On()) {  // REVERB page
+          ledarray_binary = track[current_track].reverb_amount;
+          ledarray_binary_debounce = 32;
+          if (input_knob[1].Changed()) {
+            track[current_track].reverb_amount = (uint8_t)kmap(1, 0, 255);
+            changed = true;
+          }
+        } else if (per_track_fx_mode && input_button[5].On()) {  // DELAY page
+          ledarray_binary = track[current_track].delay_amount;
+          ledarray_binary_debounce = 32;
+          if (input_knob[1].Changed()) {
+            track[current_track].delay_amount = (uint8_t)kmap(1, 0, 255);
+            changed = true;
+          }
         } else if (input_button[6].On()) {     // RESET settings
           if (!reset_button_was_held) {
             reset_started_at = get_absolute_time();
@@ -872,7 +940,8 @@ int main(void) {
             ledarray_binary = 0xff;
             ledarray_binary_debounce = 16000;
           }
-        } else {                               // BPM / pitch / level (original shift)
+        } else if (!input_button[4].On() && !input_button[5].On()) {
+                                                // BPM / pitch / level (original shift)
           if (input_knob[0].Changed()) {
             uint16_t b = kmap(0, BPM_MIN, BPM_MAX);
             if (b != bpm_set) {
