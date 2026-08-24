@@ -99,6 +99,8 @@ static constexpr uint32_t AUDIO_DIV = 41u;
 static constexpr uint64_t STEP_IRQ_NUM = (uint64_t)PWM_IRQ_HZ * 15ull;  // 16th = *60/4
 static constexpr int64_t SHIFT_DOUBLE_TAP_US = 500000;
 static constexpr uint8_t FX_SEND_DEAD_ZONE = 8;
+static constexpr int32_t FX_TAIL_GATE = 8;
+static constexpr int32_t FX_LOWCUT_DEAD_ZONE = 9;
 
 // ------------------------------------------------------------------ flash map
 #define SAVE_BPM 0       // 2 bytes
@@ -233,6 +235,8 @@ static inline bool track_triggers_at(uint8_t t, uint8_t phase) {
 }
 
 static inline int16_t clamp_i16(int32_t value) {
+  // Remove low-level fixed-point feedback loops after their audible tail.
+  if (value >= -FX_TAIL_GATE && value <= FX_TAIL_GATE) return 0;
   if (value > 32767) return 32767;
   if (value < -32768) return -32768;
   return (int16_t)value;
@@ -240,6 +244,8 @@ static inline int16_t clamp_i16(int32_t value) {
 
 static inline int32_t render_reverb_wet(int32_t input) {
   reverb_low_state += ((input - reverb_low_state) * 26) >> 8;  // ~250 Hz low-pass
+  if (reverb_low_state >= -FX_LOWCUT_DEAD_ZONE && reverb_low_state <= FX_LOWCUT_DEAD_ZONE)
+    reverb_low_state = 0;
   const int32_t send = input - reverb_low_state;
   const int32_t feedback = REVERB_FEEDBACK;
 
@@ -258,6 +264,8 @@ static inline int32_t render_reverb_wet(int32_t input) {
 
 static inline int32_t render_delay_wet(int32_t input) {
   delay_low_state += ((input - delay_low_state) * 26) >> 8;  // ~250 Hz low-pass
+  if (delay_low_state >= -FX_LOWCUT_DEAD_ZONE && delay_low_state <= FX_LOWCUT_DEAD_ZONE)
+    delay_low_state = 0;
   const int32_t send = input - delay_low_state;
   uint32_t samples = ((uint32_t)PWM_IRQ_HZ / AUDIO_DIV) * 60u / bpm_set;
   if (samples >= DELAY_BUFFER_SIZE) samples = DELAY_BUFFER_SIZE - 1;
