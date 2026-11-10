@@ -52,6 +52,7 @@
 #include "PikoAudioBank.h"
 #include "PikoSampleManager.h"
 #include "doth/button.h"
+#include "doth/distortion.h"
 #include "doth/drumpatterns.h"
 #include "doth/filter.h"
 #include "doth/knob.h"
@@ -74,8 +75,6 @@
 #define NUM_STEPS 16
 #define NUM_PHASES 64
 #define PHASES_PER_STEP (NUM_PHASES / NUM_STEPS)
-#define DISTORTION_MAX 30
-#define DISTORTION_GATE 4
 #define AUDIO_PIN 20
 #define CLOCK_PIN 22   // sync IN  (also one-wire MIDI)
 #define TRIGO_PIN 21   // sync OUT (PikoBeats CLOCKOUT)
@@ -168,6 +167,14 @@ uint8_t filter_fc = LPF_MAX + 10;  // > LPF_MAX => bypassed
 uint8_t filter_q = 0;
 uint8_t distortion = 0;
 uint8_t distortion_fat = 0;
+// 8-bit transfer table for the distortion stage. The control loop rebuilds it
+// whenever the knob, FAT or a session load changes the stage, so the audio IRQ
+// only indexes it. The inactive table stays readable while the next one is
+// being filled.
+uint8_t distortion_curve[2][256] = {};
+volatile uint8_t distortion_curve_active = 0;
+uint16_t distortion_curve_source = 0xffff;
+uint16_t distortion_makeup_q8 = 256;
 uint8_t reverb_amount = 0;
 uint8_t delay_amount = 0;
 
@@ -320,6 +327,32 @@ static inline uint8_t normalize_fx_send(uint8_t amount) {
   return amount <= FX_SEND_DEAD_ZONE ? 0 : amount;
 }
 
+// Derive the distortion stage from the current knob and FAT values. Both are
+// absolute-mapped, so comparing them every main-loop pass also covers session
+// load and settings reset without extra calls.
+static void update_distortion_stage() {
+  const uint16_t source = (uint16_t)distortion | ((uint16_t)distortion_fat << 8);
+  if (source == distortion_curve_source) return;
+  distortion_curve_source = source;
+  distortion_makeup_q8 =
+      (distortion > 0 && distortion_fat > 0)
+          ? (uint16_t)(256 + ((int32_t)distortion_fat * 32 / 255))
+          : 256;
+  if (distortion == 0) return;  // bypassed: the table is not read
+  const uint8_t next = (uint8_t)(distortion_curve_active ^ 1u);
+  distortion_build_curve(distortion_curve[next], distortion, distortion_fat);
+  distortion_curve_active = next;
+}
+
+// Identity tables so the audio IRQ can never read the zero-initialized buffer
+// (all-zero would be a full-scale DC offset) before the first build below.
+static void init_distortion_tables() {
+  for (int32_t i = 0; i < 256; ++i) {
+    distortion_curve[0][i] = (uint8_t)i;
+    distortion_curve[1][i] = (uint8_t)i;
+  }
+}
+
 // =====================================================================
 // AUDIO RENDER (PWM IRQ, every AUDIO_DIV-th call)
 // 8-voice one-shot mixer, interpolation, original PikoBeats loudness, +FX.
@@ -364,26 +397,11 @@ static inline void render_audio_frame() {
   if (mix > 127) mix = 127;
   if (mix < -127) mix = -127;
 
-  if (distortion > 0) {
-    // Do not turn 8-bit quantization tails into audible distortion.
-    if (mix >= -DISTORTION_GATE && mix <= DISTORTION_GATE) {
-      mix = 0;
-    } else {
-      mix -= mix > 0 ? DISTORTION_GATE : -DISTORTION_GATE;
-    }
-  }
-
   uint8_t a = (uint8_t)(128 + mix);
 
   if (distortion > 0) {
-    // Drive the centered mix into a symmetric hard clip for usable saturation.
-    const int32_t fat_drive = ((int32_t)distortion_fat * 4096) / (distortion_fat + 64);
-    const int32_t drive = 256 + (int32_t)distortion * 64 + fat_drive;
-    int32_t driven = ((int32_t)a - 128) * drive;
-    driven >>= 8;
-    if (driven > 127) driven = 127;
-    if (driven < -127) driven = -127;
-    a = (uint8_t)(128 + driven);
+    // Gate + drive + soft clip, built by the control loop (see distortion.h).
+    a = distortion_curve[distortion_curve_active][a];
   }
   if (filter_fc <= LPF_MAX) {
     a = filter_lpf_fat((int32_t)a, filter_fc);
@@ -393,9 +411,9 @@ static inline void render_audio_frame() {
   }
 
   int32_t output = (int32_t)a - 128;
-  if (distortion > 0 && distortion_fat > 0) {
+  if (distortion_makeup_q8 != 256) {
     // Mild post-FX makeup keeps maximum FAT from sounding quieter than FAT zero.
-    output = (output * (256 + ((int32_t)distortion_fat * 32 / 255))) >> 8;
+    output = (output * (int32_t)distortion_makeup_q8) >> 8;
   }
   if (output > 127) output = 127;
   if (output < -127) output = -127;
@@ -715,6 +733,7 @@ int main(void) {
 #endif
 
   piko_sample_manager_set_ready();
+  init_distortion_tables();
   pwm_clear_irq(audio_pin_slice);
   pwm_set_irq_enabled(audio_pin_slice, true);
   irq_set_enabled(PWM_IRQ_WRAP, true);
@@ -1012,6 +1031,7 @@ int main(void) {
       (void)first_time;
     }
 
+    update_distortion_stage();
     sleep_us(MAIN_LOOP_DELAY);
   }
 }
