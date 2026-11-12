@@ -52,6 +52,7 @@
 #include "PikoAudioBank.h"
 #include "PikoSampleManager.h"
 #include "doth/button.h"
+#include "doth/delaytime.h"
 #include "doth/distortion.h"
 #include "doth/drumpatterns.h"
 #include "doth/filter.h"
@@ -98,6 +99,7 @@ static constexpr uint32_t PWM_IRQ_HZ = 988047u;
 static constexpr uint32_t AUDIO_DIV = 41u;
 static constexpr uint64_t STEP_IRQ_NUM = (uint64_t)PWM_IRQ_HZ * 15ull;  // 16th = *60/4
 static constexpr int64_t SHIFT_DOUBLE_TAP_US = 500000;
+static constexpr int64_t HOLD_ACTION_US = 1000000;
 static constexpr uint8_t FX_SEND_DEAD_ZONE = 8;
 static constexpr int32_t FX_TAIL_GATE = 8;
 static constexpr int32_t FX_LOWCUT_DEAD_ZONE = 9;
@@ -108,22 +110,35 @@ static constexpr int32_t FX_LOWCUT_DEAD_ZONE = 9;
 #define SAVE_FILTER 3    // 1 byte
 #define SAVE_DIST 4      // 1 byte
 #define SAVE_CLOCKMODE 5 // 1 byte
-#define SAVE_REVERB 6    // 1 byte
-#define SAVE_DELAY 7     // 1 byte
-#define SAVE_TRACKS 16   // 8 * 5 = 40 -> 16..55
-#define TRACK_STRIDE 5
+#define SAVE_FAT 6       // 1 byte
+#define SAVE_TRACKS 16   // 8 * 7 = 56 -> 16..71
+#define TRACK_STRIDE 7
 #define TOFF_SAMPLE 0
 #define TOFF_PATTERN 1
 #define TOFF_PHASE 2
 #define TOFF_LEVEL 3     // level>>2 (0..250)
 #define TOFF_PITCH 4     // sampleincrement>>5 (64..256)
-#define SAVE_FORMAT 56
-#define SAVE_CHECKSUM 57
+#define TOFF_REVERB 5
+#define TOFF_DELAY 6
+#define SAVE_FORMAT 80
+#define SAVE_CHECKSUM 81
 #define SAVE_MAGIC 252
-#define SAVE_FORMAT_VERSION 2
+#define SAVE_FORMAT_VERSION 3
+#define SESSION_SLOT_COUNT NUM_VOICES
+#define SESSION_META_PAGE 0
+#define SESSION_SLOT_PAGE 1
+#define META_MAGIC 0
+#define META_VERSION 4
+#define META_OCCUPIED 5
+#define META_CHECKSUM 6
 
 const uint8_t *flash_target_contents =
     (const uint8_t *)(XIP_BASE + PIKO_SETTINGS_FLASH_OFFSET);
+uint8_t session_flash[FLASH_SECTOR_SIZE] = {};
+uint8_t return_draft[FLASH_PAGE_SIZE] = {};
+uint8_t save_source[FLASH_PAGE_SIZE] = {};
+bool has_return_draft = false;
+int8_t preview_slot = -1;
 
 // ------------------------------------------------------------------ midi map
 uint8_t midi_notes_set[8] = {36, 38, 40, 41, 43, 45, 47, 48};
@@ -175,8 +190,6 @@ uint8_t distortion_curve[2][256] = {};
 volatile uint8_t distortion_curve_active = 0;
 uint16_t distortion_curve_source = 0xffff;
 uint16_t distortion_makeup_q8 = 256;
-uint8_t reverb_amount = 0;
-uint8_t delay_amount = 0;
 
 // Three mutually different delays prevent a single metallic echo. The 250 Hz
 // low-cut keeps kick and sub out of the feedback path.
@@ -191,6 +204,14 @@ uint16_t reverb_a_pos = 0, reverb_b_pos = 0, reverb_c_pos = 0;
 int32_t reverb_low_state = 0;
 static constexpr uint16_t DELAY_BUFFER_SIZE = 30000;
 static constexpr int32_t DELAY_FEEDBACK = 140;
+// Sync-in delay timing: the quarter-note length is measured from the clock
+// pulses instead of the BPM estimate, so the echo follows the incoming tempo.
+// 0 samples means no recent clock, and the delay uses bpm_set again.
+static constexpr uint32_t DELAY_SYNC_TIMEOUT_US = 2000000;
+static constexpr uint8_t SYNC_PULSES_PER_QUARTER = 4;   // analog: pulse = 16th
+static constexpr uint8_t MIDI_PULSES_PER_QUARTER = 24;  // MIDI clock: 24 ppqn
+static volatile uint32_t delay_sync_samples = 0;
+static volatile uint32_t delay_sync_us = 0;
 int16_t delay_buffer[DELAY_BUFFER_SIZE] = {};
 uint16_t delay_pos = 0;
 int32_t delay_low_state = 0;
@@ -271,12 +292,31 @@ static inline int32_t render_reverb_wet(int32_t input) {
   return (tap_a + tap_b + tap_c) / 3;
 }
 
+// Fold a measured clock gap into the delay length. Called from the analog
+// clock edge and from every MIDI clock tick; the audio IRQ only reads the
+// result. An implausible gap (missing pulse, first pulse after a pause) is
+// ignored so one glitch cannot move the echo; the timeout in the control loop
+// returns the delay to the internally set tempo when the clock really stops.
+static void delay_update_sync(uint32_t interval_us, uint8_t pulses_per_quarter) {
+  uint32_t target = 0;
+  if (!delay_quarter_from_interval(interval_us, pulses_per_quarter,
+                                   PWM_IRQ_HZ / AUDIO_DIV, BPM_MIN, BPM_MAX,
+                                   &target)) {
+    return;
+  }
+  delay_sync_samples =
+      delay_sync_samples ? delay_smooth_quarter(delay_sync_samples, target)
+                         : target;
+}
+
 static inline int32_t render_delay_wet(int32_t input) {
   delay_low_state += ((input - delay_low_state) * 26) >> 8;  // ~250 Hz low-pass
   if (delay_low_state >= -FX_LOWCUT_DEAD_ZONE && delay_low_state <= FX_LOWCUT_DEAD_ZONE)
     delay_low_state = 0;
   const int32_t send = input - delay_low_state;
-  uint32_t samples = ((uint32_t)PWM_IRQ_HZ / AUDIO_DIV) * 60u / bpm_set;
+  // Sync input wins while it keeps arriving; otherwise use the internal BPM.
+  uint32_t samples = delay_sync_samples;
+  if (samples == 0) samples = ((uint32_t)PWM_IRQ_HZ / AUDIO_DIV) * 60u / bpm_set;
   if (samples >= DELAY_BUFFER_SIZE) samples = DELAY_BUFFER_SIZE - 1;
   const uint16_t read_pos = (uint16_t)((delay_pos + DELAY_BUFFER_SIZE - samples) % DELAY_BUFFER_SIZE);
   const int32_t tap = delay_buffer[read_pos];
@@ -325,6 +365,12 @@ static inline uint32_t kmap(uint8_t ki, uint32_t lo, uint32_t hi) {
 
 static inline uint8_t normalize_fx_send(uint8_t amount) {
   return amount <= FX_SEND_DEAD_ZONE ? 0 : amount;
+}
+
+static inline uint8_t reverse_bits(uint8_t value) {
+  value = (uint8_t)((value >> 4) | (value << 4));
+  value = (uint8_t)(((value & 0xcc) >> 2) | ((value & 0x33) << 2));
+  return (uint8_t)(((value & 0xaa) >> 1) | ((value & 0x55) << 1));
 }
 
 // Derive the distortion stage from the current knob and FAT values. Both are
@@ -547,7 +593,8 @@ void midi_timing() {
   }
   uint32_t now_time = time_us_32();
   if (midi_last_time > 0) {
-    midi_delta_sum += now_time - midi_last_time;
+    const uint32_t delta = now_time - midi_last_time;
+    midi_delta_sum += delta;
     midi_delta_count++;
     if (midi_delta_count == MIDI_DELTA_COUNT_MAX) {
       uint32_t bpm_input = (uint32_t)round(1250000.0 * MIDI_CLOCK_MULTIPLIER *
@@ -556,7 +603,9 @@ void midi_timing() {
       midi_delta_count = 0;
       midi_delta_sum = 0;
     }
+    delay_update_sync(delta, MIDI_PULSES_PER_QUARTER);
   }
+  delay_sync_us = now_time;
   midi_last_time = now_time;
   spin_unlock(state_lock, interrupt_state);
 }
@@ -566,6 +615,8 @@ void reset_clock_input_state() {
   do_sync_play = false;
   soft_sync = false;
   btn_reset = true;
+  delay_sync_samples = 0;
+  delay_sync_us = 0;
   midi_last_time = 0;
   midi_delta_sum = 0;
   midi_delta_count = 0;
@@ -597,8 +648,7 @@ static void pack_save(uint8_t *save_data) {
   save_data[SAVE_FILTER] = filter_fc;
   save_data[SAVE_DIST] = distortion;
   save_data[SAVE_CLOCKMODE] = clock_input_ittybittymidi ? CLOCK_INPUT_MIDI : CLOCK_INPUT_CLOCK;
-  save_data[SAVE_REVERB] = reverb_amount;
-  save_data[SAVE_DELAY] = delay_amount;
+  save_data[SAVE_FAT] = distortion_fat;
   for (uint8_t t = 0; t < NUM_VOICES; t++) {
     uint16_t b = SAVE_TRACKS + t * TRACK_STRIDE;
     save_data[b + TOFF_SAMPLE] = (uint8_t)voice[t].sample;
@@ -606,6 +656,8 @@ static void pack_save(uint8_t *save_data) {
     save_data[b + TOFF_PHASE] = track[t].phase;
     save_data[b + TOFF_LEVEL] = (uint8_t)(voice[t].level >> 2);
     save_data[b + TOFF_PITCH] = pitch_to_code(voice[t].sampleincrement);
+    save_data[b + TOFF_REVERB] = track[t].reverb_amount;
+    save_data[b + TOFF_DELAY] = track[t].delay_amount;
   }
   save_data[SAVE_FORMAT] = SAVE_FORMAT_VERSION;
   save_data[SAVE_CHECKSUM] = save_checksum(save_data);
@@ -615,37 +667,55 @@ static void pack_save(uint8_t *save_data) {
   save_data[SAVE_MAGIC + 3] = '1';
 }
 
-static bool unpack_load(const uint8_t *d) {
+static bool session_page_valid(const uint8_t *d) {
   if (!(d[SAVE_MAGIC + 0] == 'P' && d[SAVE_MAGIC + 1] == 'B' &&
          d[SAVE_MAGIC + 2] == 'S' && d[SAVE_MAGIC + 3] == '1' &&
-        (d[SAVE_FORMAT] == 1 || d[SAVE_FORMAT] == SAVE_FORMAT_VERSION) &&
-        d[SAVE_CHECKSUM] == save_checksum(d))) {
+         d[SAVE_FORMAT] == SAVE_FORMAT_VERSION &&
+         d[SAVE_CHECKSUM] == save_checksum(d))) {
     return false;
   }
+  return true;
+}
+
+static bool unpack_load(const uint8_t *d) {
+  if (!session_page_valid(d)) return false;
   param_set_bpm((uint16_t)(d[SAVE_BPM] << 8) + d[SAVE_BPM + 1]);
   master_volume = (uint16_t)d[SAVE_MASTER] << 3;
   if (master_volume > MASTER_MAX) master_volume = MASTER_MAX;
   filter_fc = d[SAVE_FILTER];
   distortion = d[SAVE_DIST] > DISTORTION_MAX ? DISTORTION_MAX : d[SAVE_DIST];
+  distortion_fat = d[SAVE_FAT];
   clock_input_ittybittymidi = (d[SAVE_CLOCKMODE] == CLOCK_INPUT_MIDI);
-  reverb_amount = d[SAVE_REVERB];
-  delay_amount = d[SAVE_DELAY];
   uint32_t count = piko_audio_sample_count();
   for (uint8_t t = 0; t < NUM_VOICES; t++) {
     uint16_t b = SAVE_TRACKS + t * TRACK_STRIDE;
     voice[t].sample = count ? (d[b + TOFF_SAMPLE] % count) : 0;
     track[t].pattern_idx = (uint8_t)(d[b + TOFF_PATTERN] % NUMPATTERNS);
-    // Format v1 stored 16-step rotation; preserve it at the matching phase.
-    track[t].phase = d[SAVE_FORMAT] == 1 ? (uint8_t)((d[b + TOFF_PHASE] & 15u) * PHASES_PER_STEP)
-                                         : d[b + TOFF_PHASE] & (NUM_PHASES - 1);
+    track[t].phase = d[b + TOFF_PHASE] & (NUM_PHASES - 1);
     voice[t].level = (uint16_t)d[b + TOFF_LEVEL] << 2;
     if (voice[t].level > LEVEL_MAX) voice[t].level = LEVEL_MAX;
     voice[t].sampleincrement = pitch_from_code(d[b + TOFF_PITCH]);
-    track[t].reverb_amount = normalize_fx_send(reverb_amount);
-    track[t].delay_amount = normalize_fx_send(delay_amount);
+    track[t].reverb_amount = normalize_fx_send(d[b + TOFF_REVERB]);
+    track[t].delay_amount = normalize_fx_send(d[b + TOFF_DELAY]);
     recompute_track(t);
   }
   return true;
+}
+
+static uint8_t meta_checksum(const uint8_t *d) {
+  uint8_t checksum = 0;
+  for (uint8_t i = 0; i < META_CHECKSUM; i++) checksum += d[i];
+  return checksum;
+}
+
+static bool session_meta_valid(const uint8_t *d) {
+  return d[META_MAGIC + 0] == 'P' && d[META_MAGIC + 1] == 'B' &&
+         d[META_MAGIC + 2] == 'S' && d[META_MAGIC + 3] == '3' &&
+         d[META_VERSION] == SAVE_FORMAT_VERSION && d[META_CHECKSUM] == meta_checksum(d);
+}
+
+static uint8_t *slot_page(uint8_t slot) {
+  return session_flash + (SESSION_SLOT_PAGE + slot) * FLASH_PAGE_SIZE;
 }
 
 // =====================================================================
@@ -722,9 +792,6 @@ int main(void) {
   midiout = MidiOut_malloc(0, true);
   output_trigger.Init(TRIGO_PIN, 10, MAIN_LOOP_HZ);  // SYNC OUT
 
-  uint8_t save_data[FLASH_PAGE_SIZE];
-  pack_save(save_data);
-
   onewiremidi = Onewiremidi_new(pio1, 0, CLOCK_PIN, midi_note_on, midi_note_off,
                                 midi_start, midi_continue, midi_stop, midi_timing);
 
@@ -756,11 +823,20 @@ int main(void) {
   absolute_time_t save_started_at;
   bool save_button_was_held = false;
   bool save_completed_for_press = false;
-  bool save_pending = false;
+  bool session_write_pending = false;
   absolute_time_t reset_started_at;
   bool reset_button_was_held = false;
   bool reset_completed_for_press = false;
   bool reset_settings_pending = false;
+  enum picker_t { PICKER_NONE, PICKER_LOAD, PICKER_SAVE } picker = PICKER_NONE;
+  uint8_t picker_indicator = 0;
+  absolute_time_t picker_indicator_until = make_timeout_time_ms(0);
+  uint8_t snapshot_trace_indicator = 0;
+  absolute_time_t snapshot_trace_at = make_timeout_time_ms(0);
+  absolute_time_t snapshot_trace_until = make_timeout_time_ms(0);
+  int8_t picker_slot = -1;
+  absolute_time_t picker_slot_started_at;
+  bool picker_slot_cancelled = false;
   RunningAverage ra;
   ra.Init(5);
 
@@ -768,11 +844,10 @@ int main(void) {
     clock_sync_ms = 0; clock_hits = 0; clock_pin_last = 0;
     ra.Init(5); reset_clock_input_state();
   };
-  auto save_settings = [&]() {
-    pack_save(save_data);
+  auto write_sessions = [&]() {
     uint32_t ints = piko_flash_write_begin();
     flash_range_erase(PIKO_SETTINGS_FLASH_OFFSET, FLASH_SECTOR_SIZE);
-    flash_range_program(PIKO_SETTINGS_FLASH_OFFSET, save_data, FLASH_PAGE_SIZE);
+    flash_range_program(PIKO_SETTINGS_FLASH_OFFSET, session_flash, FLASH_SECTOR_SIZE);
     piko_flash_write_end(ints);
   };
   auto reset_settings = [&]() {
@@ -783,8 +858,6 @@ int main(void) {
     filter_q = 0;
     distortion = 0;
     distortion_fat = 0;
-    reverb_amount = 0;
-    delay_amount = 0;
     reset_fx_buffers();
     clock_input_ittybittymidi = CLOCK_INPUT_CLOCK;
     reset_clock_input_state();
@@ -802,11 +875,60 @@ int main(void) {
       recompute_track(v);
     }
   };
-  auto erase_settings = [&]() {
-    uint32_t ints = piko_flash_write_begin();
-    flash_range_erase(PIKO_SETTINGS_FLASH_OFFSET, FLASH_SECTOR_SIZE);
-    piko_flash_write_end(ints);
+  auto init_sessions = [&]() {
+    for (uint32_t i = 0; i < FLASH_SECTOR_SIZE; i++) session_flash[i] = 0xff;
+    session_flash[META_MAGIC + 0] = 'P';
+    session_flash[META_MAGIC + 1] = 'B';
+    session_flash[META_MAGIC + 2] = 'S';
+    session_flash[META_MAGIC + 3] = '3';
+    session_flash[META_VERSION] = SAVE_FORMAT_VERSION;
+    session_flash[META_OCCUPIED] = 0;
+    session_flash[META_CHECKSUM] = meta_checksum(session_flash);
   };
+  auto update_session_meta = [&]() {
+    session_flash[META_CHECKSUM] = meta_checksum(session_flash);
+  };
+  auto trace_snapshot = [&](uint8_t source, const uint8_t *snapshot, uint32_t delay_ms = 0) {
+    // The high nibble names the exact buffer; the low nibble fingerprints its packed payload.
+    snapshot_trace_indicator = (uint8_t)((source << 4) | (save_checksum(snapshot) & 0x0f));
+    snapshot_trace_at = make_timeout_time_ms(delay_ms);
+    snapshot_trace_until = make_timeout_time_ms(delay_ms + 1500);
+  };
+  auto slot_occupied = [&](uint8_t slot) {
+    return session_flash[META_OCCUPIED] & (uint8_t)(1u << slot);
+  };
+  auto capture_return_draft = [&]() {
+    if (!has_return_draft) {
+      pack_save(return_draft);
+      has_return_draft = true;
+      trace_snapshot(1, return_draft, 500);
+    }
+  };
+  auto load_slot = [&](uint8_t slot) {
+    capture_return_draft();
+    if (slot_occupied(slot)) {
+      unpack_load(slot_page(slot));
+      trace_snapshot(2, slot_page(slot));
+      preview_slot = slot;
+    } else {
+      reset_settings();
+      preview_slot = -1;
+    }
+  };
+  auto clear_working = [&]() {
+    if (preview_slot >= 0) {
+      for (uint32_t i = 0; i < FLASH_PAGE_SIZE; i++) slot_page((uint8_t)preview_slot)[i] = 0xff;
+      session_flash[META_OCCUPIED] &= (uint8_t)~(1u << preview_slot);
+      update_session_meta();
+      session_write_pending = true;
+    }
+    reset_settings();
+    has_return_draft = false;
+    preview_slot = -1;
+    picker = PICKER_NONE;
+  };
+  for (uint32_t i = 0; i < FLASH_SECTOR_SIZE; i++) session_flash[i] = flash_target_contents[i];
+  if (!session_meta_valid(session_flash)) init_sessions();
 
   // =================== CONTROL LOOP ===================
   while (1) {
@@ -818,21 +940,13 @@ int main(void) {
 
     if (debounce_saving > 0) {
       debounce_saving--;
-      if (debounce_saving == 0) save_settings();
+      if (debounce_saving == 0) session_write_pending = true;
     }
-    if (save_pending && !piko_audio_bank_mutating()) {
-      save_settings();
-      save_pending = false;
+    if (session_write_pending && !piko_audio_bank_mutating()) {
+      write_sessions();
+      session_write_pending = false;
     }
-    if (reset_settings_pending && !piko_audio_bank_mutating()) {
-      erase_settings();
-      reset_settings_pending = false;
-    }
-    if (clock_ms == 100) {
-      const uint32_t interrupt_state = spin_lock_blocking(state_lock);
-      unpack_load(flash_target_contents);
-      spin_unlock(state_lock, interrupt_state);
-    }
+    if (reset_settings_pending) reset_settings_pending = false;
 
     // ---------- SYNC IN : analog clock on CLOCK_PIN (kept verbatim) ----------
     {
@@ -842,6 +956,11 @@ int main(void) {
         if (clock_pin == 1 && clock_pin_last == 0) {
           if (syncing_clicks < 10) { syncing_clicks++; is_syncing = true; }
           do_sync_play = true;
+          const uint32_t now_us = time_us_32();
+          if (delay_sync_us != 0) {
+            delay_update_sync(now_us - delay_sync_us, SYNC_PULSES_PER_QUARTER);
+          }
+          delay_sync_us = now_us;
           if (clock_sync_ms > 10000) {
             btn_reset = true; clock_hits = 0;
           } else {
@@ -860,11 +979,22 @@ int main(void) {
       spin_unlock(state_lock, interrupt_state);
     }
 
+    // The delay follows the sync clock only while it keeps arriving; otherwise
+    // it returns to the internally set tempo.
+    if (delay_sync_samples != 0 &&
+        (uint32_t)(time_us_32() - delay_sync_us) >= DELAY_SYNC_TIMEOUT_US) {
+      delay_sync_samples = 0;
+    }
+
     // ---------- SYNC OUT ----------
     output_trigger.Update();
 
     // ---------- LEDs : groove display (MSB-first) ----------
-    if (ledarray_binary_debounce > 0) {
+    if (time_reached(snapshot_trace_at) && !time_reached(snapshot_trace_until)) {
+      ledarray.SetBinary(snapshot_trace_indicator);
+    } else if (picker != PICKER_NONE && !time_reached(picker_indicator_until)) {
+      ledarray.SetBinary(picker_indicator);
+    } else if (ledarray_binary_debounce > 0) {
       ledarray_binary_debounce--;
       ledarray.SetBinary(ledarray_binary);
     } else {
@@ -881,7 +1011,8 @@ int main(void) {
       for (uint8_t i = 0; i < NUM_BUTTONS; i++) input_button[i].Read();
       for (uint8_t k = 0; k < NUM_KNOBS; k++) input_knob[k].Read();
 
-      bool shift = input_shift.On();
+      const bool shift_down = input_shift.On();
+      bool shift = shift_down;
       const absolute_time_t now = get_absolute_time();
       if (input_shift.Rising()) {
         if (shift_tap_armed &&
@@ -908,6 +1039,8 @@ int main(void) {
           absolute_time_diff_us(shift_tap_released_at, now) > SHIFT_DOUBLE_TAP_US) {
         shift_tap_armed = false;
       }
+      // Pickers stay active after releasing the modifier; their buttons are slots.
+      if (picker != PICKER_NONE) shift = true;
       // pot-relock on context change (mirrors PikoBeats lockpots)
       int held = -1;
       for (uint8_t i = 0; i < NUM_BUTTONS; i++)
@@ -930,7 +1063,85 @@ int main(void) {
       const uint32_t interrupt_state = spin_lock_blocking(state_lock);
 
       if (shift) {
-        if (per_track_fx_mode && input_button[0].On()) {  // FAT page
+        if (picker != PICKER_NONE) {
+          ledarray_binary = reverse_bits(session_flash[META_OCCUPIED]);
+          ledarray_binary_debounce = 32;
+          if (shift_down && input_button[6].On()) {
+            if (!reset_button_was_held) {
+              reset_started_at = get_absolute_time();
+              reset_button_was_held = true;
+              reset_completed_for_press = false;
+            } else if (!reset_completed_for_press &&
+                       absolute_time_diff_us(reset_started_at, get_absolute_time()) >= HOLD_ACTION_US) {
+              if (per_track_fx_mode) {
+                clear_working();
+              } else if (has_return_draft) {
+                unpack_load(return_draft);
+                trace_snapshot(3, return_draft);
+                has_return_draft = false;
+                preview_slot = -1;
+                picker = PICKER_NONE;
+              }
+              reset_completed_for_press = true;
+            }
+          } else if (picker == PICKER_SAVE && input_button[7].On() && input_shift.Rising()) {
+            for (uint32_t i = 0; i < FLASH_PAGE_SIZE; i++) return_draft[i] = save_source[i];
+            has_return_draft = true;
+            unpack_load(save_source);
+            trace_snapshot(4, save_source, 500);
+            picker = PICKER_LOAD;
+            picker_indicator = 0x55;
+            picker_indicator_until = make_timeout_time_ms(500);
+            picker_slot = -1;
+          } else {
+            for (uint8_t i = 0; i < SESSION_SLOT_COUNT; i++) {
+              if (!input_button[i].Rising()) continue;
+              picker_slot = i;
+              picker_slot_started_at = get_absolute_time();
+              picker_slot_cancelled = false;
+            }
+            if (picker_slot >= 0) {
+              for (uint8_t i = 0; i < SESSION_SLOT_COUNT; i++)
+                if (i != picker_slot && input_button[i].On()) picker_slot_cancelled = true;
+              if (shift_down) picker_slot_cancelled = true;
+              if (input_button[picker_slot].Falling()) {
+                const bool long_hold = absolute_time_diff_us(picker_slot_started_at, get_absolute_time()) >= HOLD_ACTION_US;
+                const uint8_t slot = (uint8_t)picker_slot;
+                if (!picker_slot_cancelled && picker == PICKER_LOAD) {
+                  load_slot(slot);  // Short release auditions; long release accepts.
+                  if (long_hold) picker = PICKER_NONE;
+                } else if (!picker_slot_cancelled && long_hold) {
+                  for (uint32_t i = 0; i < FLASH_PAGE_SIZE; i++) slot_page(slot)[i] = save_source[i];
+                  session_flash[META_OCCUPIED] |= (uint8_t)(1u << slot);
+                  update_session_meta();
+                  session_write_pending = true;
+                  unpack_load(save_source);
+                  trace_snapshot(4, save_source);
+                  preview_slot = slot;
+                  has_return_draft = false;
+                  picker = PICKER_NONE;
+                } else if (!picker_slot_cancelled && slot_occupied(slot)) {
+                  unpack_load(slot_page(slot));  // Short save-picker release auditions.
+                  trace_snapshot(2, slot_page(slot));
+                  preview_slot = slot;
+                } else if (!picker_slot_cancelled) {
+                  reset_settings();
+                  preview_slot = -1;
+                }
+                picker_slot = -1;
+              }
+            }
+          }
+        } else if (per_track_fx_mode && input_button[7].On()) {  // SAVE picker
+          if (input_button[7].Rising()) {
+            pack_save(save_source);
+            trace_snapshot(4, save_source, 500);
+            picker = PICKER_SAVE;
+            picker_indicator = 0xaa;
+            picker_indicator_until = make_timeout_time_ms(500);
+            picker_slot = -1;
+          }
+        } else if (per_track_fx_mode && input_button[0].On()) {  // FAT page
           ledarray_binary = distortion_fat;
           ledarray_binary_debounce = 32;
           if (input_knob[2].Changed()) { distortion_fat = (uint8_t)kmap(2, 0, 255); changed = true; }
@@ -961,27 +1172,44 @@ int main(void) {
             track[current_track].delay_amount = normalize_fx_send((uint8_t)kmap(1, 0, 255));
             changed = true;
           }
-        } else if (input_button[6].On()) {     // RESET settings
+        } else if (per_track_fx_mode && input_button[6].On()) {  // CLEAR current
           if (!reset_button_was_held) {
             reset_started_at = get_absolute_time();
             reset_button_was_held = true;
             reset_completed_for_press = false;
           } else if (!reset_completed_for_press &&
-                     absolute_time_diff_us(reset_started_at, get_absolute_time()) >= 1000000) {
-            reset_settings();
-            reset_settings_pending = true;
+                     absolute_time_diff_us(reset_started_at, get_absolute_time()) >= HOLD_ACTION_US) {
+            clear_working();
             reset_completed_for_press = true;
             ledarray_binary = 0xff;
             ledarray_binary_debounce = 16000;
           }
-        } else if (input_button[7].On()) {     // SAVE (hold)
+        } else if (input_button[6].On()) {     // RETURN draft
+          if (!reset_button_was_held) {
+            reset_started_at = get_absolute_time();
+            reset_button_was_held = true;
+            reset_completed_for_press = false;
+          } else if (!reset_completed_for_press &&
+                     absolute_time_diff_us(reset_started_at, get_absolute_time()) >= HOLD_ACTION_US) {
+            if (has_return_draft) {
+              unpack_load(return_draft);
+              trace_snapshot(3, return_draft);
+              has_return_draft = false;
+              preview_slot = -1;
+            }
+            reset_completed_for_press = true;
+          }
+        } else if (input_button[7].On()) {     // LOAD picker (hold)
           if (!save_button_was_held) {
             save_started_at = get_absolute_time();
             save_button_was_held = true;
             save_completed_for_press = false;
           } else if (!save_completed_for_press &&
-                     absolute_time_diff_us(save_started_at, get_absolute_time()) >= 1000000) {
-            save_pending = true;
+                     absolute_time_diff_us(save_started_at, get_absolute_time()) >= HOLD_ACTION_US) {
+            capture_return_draft();
+            picker = PICKER_LOAD;
+            picker_indicator = 0x55;
+            picker_indicator_until = make_timeout_time_ms(500);
             save_completed_for_press = true;
             ledarray_binary = 0xff;
             ledarray_binary_debounce = 16000;

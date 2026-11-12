@@ -31,12 +31,16 @@ import {
 import { DeviceInfo, PikocoreSerial, isCompatibleFirmware } from './serial';
 import ittybittymidiConnection from './assets/ittybittymidi_connection.jpg';
 import pikocoreInstructions from './assets/pikocore_instructions.png';
+import firmware16Mb from '../public/pikocore-16mb.uf2?url';
+import firmware4Mb from '../public/pikocore-4mb.uf2?url';
+import firmware2Mb from '../public/pikocore-2mb.uf2?url';
 
 const serial = new PikocoreSerial();
 const requiredFirmwareLabel = '2.2 or newer';
 const firmwareOptions = [
   {
     file: 'pikocore-16mb.uf2',
+    url: firmware16Mb,
     name: 'pikocore-16mb.uf2',
     label: '16 MB pikocore',
     title: 'Download the default 16 MB pikocore UF2 firmware',
@@ -44,6 +48,7 @@ const firmwareOptions = [
   },
   {
     file: 'pikocore-4mb.uf2',
+    url: firmware4Mb,
     name: 'pikocore-4mb.uf2',
     label: '4 MB',
     title: 'Download the 4 MB UF2 firmware',
@@ -51,6 +56,7 @@ const firmwareOptions = [
   },
   {
     file: 'pikocore-2mb.uf2',
+    url: firmware2Mb,
     name: 'pikocore-2mb.uf2',
     label: '2 MB',
     title: 'Download the 2 MB UF2 firmware',
@@ -152,7 +158,7 @@ export function App() {
   const uploadNeedsSync = connected && incompatibleDevice == null && bankDirty;
   const uploadDisabled = !connected || incompatibleDevice != null || busy || overCapacity || (!uploadNeedsSync && samples.length === 0);
   const selectedFirmware = firmwareOptions.find((option) => option.file === firmwareFile) ?? firmwareOptions[0];
-  const firmwareDownloadUrl = `${import.meta.env.BASE_URL}${selectedFirmware.file}`;
+  const firmwareDownloadUrl = selectedFirmware.url;
   const uploadTransferText =
     busy && status.text === 'Uploading' && uploadDetail
       ? formatTransferDetail(uploadDetail)
