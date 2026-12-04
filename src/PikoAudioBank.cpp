@@ -46,16 +46,6 @@ uint32_t detect_flash_total_bytes() {
   return 1u << capacity_code;
 }
 
-bool record_valid(const PikoBankSampleRecord& record, uint32_t total_audio_bytes) {
-  if (record.frame_count == 0 || record.source_bpm == 0 || record.beat_count == 0) {
-    return false;
-  }
-  if (record.offset > total_audio_bytes) {
-    return false;
-  }
-  return record.frame_count <= total_audio_bytes - record.offset;
-}
-
 void sanitize_name(char* name, uint32_t len) {
   name[len - 1u] = '\0';
   for (uint32_t j = 0; j < len - 1u; ++j) {
@@ -109,22 +99,12 @@ void piko_audio_bank_rescan() {
   audio_bytes = 0;
   memset(samples, 0, sizeof(samples));
 
-  if (header->magic != PIKO_BANK_MAGIC ||
-      header->version != PIKO_BANK_VERSION ||
-      header->header_size != PIKO_BANK_HEADER_SIZE ||
-      header->sample_rate != PIKO_BANK_SAMPLE_RATE ||
-      header->sample_count > PIKO_BANK_MAX_SAMPLES ||
-      header->audio_bytes > audio_capacity_bytes ||
-      header->capacity_bytes > audio_capacity_bytes) {
+  if (!piko_bank_header_valid(*header, audio_capacity_bytes)) {
     return;
   }
 
   for (uint32_t i = 0; i < header->sample_count; ++i) {
     const PikoBankSampleRecord& record = header->samples[i];
-    if (!record_valid(record, header->audio_bytes)) {
-      return;
-    }
-
     samples[i].offset = record.offset;
     samples[i].frame_count = record.frame_count;
     samples[i].source_bpm = record.source_bpm;
@@ -192,6 +172,10 @@ uint8_t piko_audio_read_byte(uint32_t offset) {
 }
 
 uint8_t piko_raw_val(uint32_t sample_index, uint32_t frame_index) {
+#if PIKO_CLEAN_AUDIO
+  // Compatibility accessor only. The clean renderer uses piko_pcm_val directly.
+  return (static_cast<int32_t>(piko_pcm_val(sample_index, frame_index)) + 32768) >> 8;
+#else
   if (!bank_valid || sample_count == 0) {
     return 128u;
   }
@@ -200,6 +184,15 @@ uint8_t piko_raw_val(uint32_t sample_index, uint32_t frame_index) {
     return 128u;
   }
   return piko_audio_read_byte(sample.offset + (frame_index % sample.frame_count));
+#endif
+}
+
+int16_t piko_pcm_val(uint32_t sample_index, uint32_t frame_index) {
+  if (!bank_valid || sample_index >= sample_count) return 0;
+  const uint8_t* audio =
+      reinterpret_cast<const uint8_t*>(XIP_BASE + PIKO_AUDIO_FLASH_OFFSET +
+                                       PIKO_BANK_HEADER_SIZE);
+  return piko_bank_pcm_read(audio, samples[sample_index], frame_index);
 }
 
 uint32_t piko_raw_len(uint32_t sample_index) {

@@ -162,26 +162,8 @@ bool validate_header(const PikoBankHeader& header, uint32_t total_len) {
     return false;
   }
   const uint32_t audio_bytes = total_len - PIKO_BANK_HEADER_SIZE;
-  if (header.magic != PIKO_BANK_MAGIC ||
-      header.version != PIKO_BANK_VERSION ||
-      header.header_size != PIKO_BANK_HEADER_SIZE ||
-      header.sample_rate != PIKO_BANK_SAMPLE_RATE ||
-      header.sample_count > PIKO_BANK_MAX_SAMPLES ||
-      header.audio_bytes != audio_bytes ||
-      header.audio_bytes > piko_audio_capacity_bytes() ||
-      header.capacity_bytes > piko_audio_capacity_bytes()) {
-    return false;
-  }
-
-  for (uint32_t i = 0; i < header.sample_count; ++i) {
-    const PikoBankSampleRecord& record = header.samples[i];
-    if (record.frame_count == 0 || record.source_bpm == 0 ||
-        record.beat_count == 0 || record.offset > header.audio_bytes ||
-        record.frame_count > header.audio_bytes - record.offset) {
-      return false;
-    }
-  }
-  return true;
+  return header.audio_bytes == audio_bytes &&
+         piko_bank_header_valid(header, piko_audio_capacity_bytes());
 }
 
 void handle_info() {

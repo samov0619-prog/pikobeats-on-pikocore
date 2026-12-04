@@ -1,4 +1,4 @@
-import { BANK_HEADER_SIZE, BANK_MAX_SAMPLES, BANK_VERSION } from './bank';
+import { BANK_HEADER_SIZE, BANK_MAX_SAMPLES, LEGACY_FORMAT, PCM16_FORMAT } from './bank';
 
 export interface DeviceInfo {
   firmware: string;
@@ -22,7 +22,8 @@ export function isCompatibleFirmware(info: DeviceInfo): boolean {
   return (
     info.protocolVersion != null &&
     info.protocolVersion >= 1 &&
-    info.bankVersion === BANK_VERSION &&
+    ((info.bankVersion === LEGACY_FORMAT.version && info.sampleRate === LEGACY_FORMAT.sampleRate) ||
+      (info.bankVersion === PCM16_FORMAT.version && info.sampleRate === PCM16_FORMAT.sampleRate)) &&
     info.bankHeaderSize === BANK_HEADER_SIZE &&
     info.bankMaxSamples != null &&
     info.bankMaxSamples >= BANK_MAX_SAMPLES

@@ -35,6 +35,17 @@ describe('firmware compatibility', () => {
     expect(isCompatibleFirmware(info)).toBe(true);
   });
 
+  it('accepts PCM16 firmware only with its matching sample rate', () => {
+    const metadata = ` PROTO 1 BANK_VERSION 3 BANK_HEADER_SIZE ${BANK_HEADER_SIZE} BANK_MAX_SAMPLES ${BANK_MAX_SAMPLES}`;
+    expect(isCompatibleFirmware(parseInfo(baseInfo.replace('SR 24000', 'SR 22050') + metadata))).toBe(true);
+    expect(isCompatibleFirmware(parseInfo(baseInfo + metadata))).toBe(false);
+  });
+
+  it('rejects legacy firmware with the wrong sample rate', () => {
+    const metadata = ` PROTO 1 BANK_VERSION 2 BANK_HEADER_SIZE ${BANK_HEADER_SIZE} BANK_MAX_SAMPLES ${BANK_MAX_SAMPLES}`;
+    expect(isCompatibleFirmware(parseInfo(baseInfo.replace('SR 24000', 'SR 22050') + metadata))).toBe(false);
+  });
+
   it('rejects wrong bank version', () => {
     const info = parseInfo(`${baseInfo} PROTO 1 BANK_VERSION 1 BANK_HEADER_SIZE ${BANK_HEADER_SIZE} BANK_MAX_SAMPLES ${BANK_MAX_SAMPLES}\nEND\n`);
 

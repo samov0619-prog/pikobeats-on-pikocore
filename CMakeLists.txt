@@ -1,5 +1,17 @@
 cmake_minimum_required(VERSION 3.18)
 
+option(PIKO_HOST_TESTS "Build platform-independent audio tests without Pico SDK" OFF)
+if(PIKO_HOST_TESTS)
+	project(piko_audio_tests LANGUAGES CXX)
+	set(CMAKE_CXX_STANDARD 17)
+	set(CMAKE_CXX_STANDARD_REQUIRED ON)
+	enable_testing()
+	add_subdirectory(tests)
+	return()
+endif()
+
+option(PIKO_CLEAN_AUDIO "Use experimental PCM16 renderer/bank (DMA output still pending)" OFF)
+
 if(NOT PICO_SDK_PATH)
 	if(DEFINED ENV{PICO_SDK_PATH})
 		set(PICO_SDK_PATH "$ENV{PICO_SDK_PATH}")
@@ -64,6 +76,7 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 include(target_compile_definitions.cmake)
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
+	PIKO_CLEAN_AUDIO=$<BOOL:${PIKO_CLEAN_AUDIO}>
 	PIKO_FIRMWARE_RESERVE=524288u
 	PICO_STDIO_USB_CONNECTION_WITHOUT_DTR=1
 	USBD_MANUFACTURER="infinitedigits"

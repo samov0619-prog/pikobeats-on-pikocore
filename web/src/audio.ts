@@ -1,4 +1,4 @@
-import { BANK_SAMPLE_RATE, BankSample, signedByteToFloat } from './bank';
+import { BANK_SAMPLE_RATE, BankFormat, BankSample, LEGACY_FORMAT, Pcm, pcmToFloat } from './bank';
 
 const LOOP_BEAT_COUNTS = [4, 8, 16, 32, 48, 64, 72, 96];
 const BPM_MIN = 100;
@@ -19,8 +19,8 @@ export function inferBeatsFromName(name: string): number | null {
   return beats > 0 ? beats : null;
 }
 
-export function estimateLoopFromFrames(frameCount: number): { bpm: number; beats: number } {
-  const seconds = frameCount / BANK_SAMPLE_RATE;
+export function estimateLoopFromFrames(frameCount: number, sampleRate = BANK_SAMPLE_RATE): { bpm: number; beats: number } {
+  const seconds = frameCount / sampleRate;
   let best: { rangeError: number; integerError: number; beats: number; bpm: number } | null = null;
   for (const beats of LOOP_BEAT_COUNTS) {
     const exact = (beats * 60) / seconds;
@@ -50,10 +50,55 @@ export function estimateBpmFromFrames(frameCount: number): number {
   return estimateLoopFromFrames(frameCount).bpm;
 }
 
-export async function decodeAndEncodeFile(file: File): Promise<BankSample> {
+// Legacy imports retain their previous normalization. PCM16 keeps source
+// levels: only out-of-range values clip, with no per-file peak adjustment.
+export function encodePcm(data: Float32Array, format: BankFormat): { pcm: Pcm; peak: number } {
+  if (format.frameBytes === 2) {
+    const pcm = new Int16Array(data.length);
+    let peak = 0;
+    for (let i = 0; i < data.length; i++) {
+      const value = Number.isFinite(data[i]) ? data[i] : 0;
+      pcm[i] = Math.max(-32768, Math.min(32767, Math.round(value * 32768)));
+      // Peak stays an informational 8-bit field; audio never passes through it.
+      peak = Math.max(peak, Math.min(255, Math.ceil(Math.abs(pcm[i]) / 128)));
+    }
+    return { pcm, peak };
+  }
+  let peakFloat = 0;
+  for (const value of data) peakFloat = Math.max(peakFloat, Math.abs(value));
+  const gain = peakFloat > 0 ? TARGET_PEAK / peakFloat : 1;
+  const pcm = new Uint8Array(data.length);
+  let peak = 0;
+  for (let i = 0; i < data.length; i++) {
+    const quantized = Math.max(-128, Math.min(127, Math.round(data[i] * gain * 127)));
+    peak = Math.max(peak, Math.abs(quantized));
+    pcm[i] = Math.max(0, Math.min(255, quantized + 128));
+  }
+  return { pcm, peak };
+}
+
+export async function decodeAndEncodeFile(file: File, format = LEGACY_FORMAT): Promise<BankSample> {
+  if (format.frameBytes === 2) {
+    // decodeAudioData resamples to the context rate using the browser's audio
+    // resampler. Avoid decoding through the output device rate first, a second
+    // resample, and the old 20 kHz biquad above the new bank's Nyquist limit.
+    const context = new OfflineAudioContext(1, 1, format.sampleRate);
+    const buffer = await context.decodeAudioData(await file.arrayBuffer());
+    const mono = new Float32Array(buffer.length);
+    for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+      const data = buffer.getChannelData(channel);
+      for (let i = 0; i < data.length; i++) mono[i] += data[i] / buffer.numberOfChannels;
+    }
+    return makeSample(file.name, mono, format);
+  }
+
   const context = new AudioContext();
-  const buffer = await context.decodeAudioData(await file.arrayBuffer());
-  await context.close();
+  let buffer: AudioBuffer;
+  try {
+    buffer = await context.decodeAudioData(await file.arrayBuffer());
+  } finally {
+    await context.close();
+  }
 
   const mono = new Float32Array(buffer.length);
   for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
@@ -81,38 +126,32 @@ export async function decodeAndEncodeFile(file: File): Promise<BankSample> {
   const rendered = await offline.startRendering();
   const data = rendered.getChannelData(0);
 
-  let peakFloat = 0;
-  for (const value of data) peakFloat = Math.max(peakFloat, Math.abs(value));
-  const gain = peakFloat > 0 ? TARGET_PEAK / peakFloat : 1;
+  return makeSample(file.name, data, format);
+}
 
-  const pcm = new Uint8Array(data.length);
-  let peak = 0;
-  for (let i = 0; i < data.length; i++) {
-    const quantized = Math.max(-128, Math.min(127, Math.round(data[i] * gain * 127)));
-    peak = Math.max(peak, Math.abs(quantized));
-    pcm[i] = Math.max(0, Math.min(255, quantized + 128));
-  }
-
-  const estimated = estimateLoopFromFrames(pcm.length);
-  const bpm = inferBpmFromName(file.name) ?? estimated.bpm;
-  const beats = inferBeatsFromName(file.name) ?? estimated.beats;
+function makeSample(filename: string, data: Float32Array, format: BankFormat): BankSample {
+  const { pcm, peak } = encodePcm(data, format);
+  const estimated = estimateLoopFromFrames(pcm.length, format.sampleRate);
+  const bpm = inferBpmFromName(filename) ?? estimated.bpm;
+  const beats = inferBeatsFromName(filename) ?? estimated.beats;
   return {
     id: crypto.randomUUID(),
-    name: file.name.replace(/\.[^.]+$/, ''),
+    name: filename.replace(/\.[^.]+$/, ''),
     bpm,
     beats,
     peak,
     pcm,
+    sampleRate: format.sampleRate,
     cropStart: 0,
     cropEnd: pcm.length,
   };
 }
 
-export function makePreviewBuffer(context: AudioContext, pcm: Uint8Array): AudioBuffer {
-  const buffer = context.createBuffer(1, pcm.length, BANK_SAMPLE_RATE);
+export function makePreviewBuffer(context: AudioContext, pcm: Pcm, sampleRate: number): AudioBuffer {
+  const buffer = context.createBuffer(1, pcm.length, sampleRate);
   const channel = buffer.getChannelData(0);
   for (let i = 0; i < pcm.length; i++) {
-    channel[i] = signedByteToFloat(pcm[i]) / 128;
+    channel[i] = pcmToFloat(pcm, i);
   }
   return buffer;
 }

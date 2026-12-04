@@ -21,11 +21,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { decodeAndEncodeFile, makePreviewBuffer } from './audio';
 import {
   BANK_MAX_SAMPLES,
-  BANK_SAMPLE_RATE,
   BankSample,
+  bankFormat,
   buildBankBlob,
   croppedPcm,
-  parseBankBlob,
+  parseBankBackup,
+  pcmToFloat,
+  requireBankFormat,
+  snapshotBankBlob,
   usedAudioBytes,
 } from './bank';
 import { DeviceInfo, PikocoreSerial, isCompatibleFirmware } from './serial';
@@ -36,7 +39,7 @@ import firmware4Mb from '../public/pikocore-4mb.uf2?url';
 import firmware2Mb from '../public/pikocore-2mb.uf2?url';
 
 const serial = new PikocoreSerial();
-const requiredFirmwareLabel = '2.2 or newer';
+const requiredFirmwareLabel = 'protocol 1, bank v2 at 24 kHz or bank v3 at 22.05 kHz';
 const firmwareOptions = [
   {
     file: 'pikocore-16mb.uf2',
@@ -80,6 +83,7 @@ interface TransferDetail {
 
 export function App() {
   const [samples, setSamples] = useState<BankSample[]>([]);
+  const [deviceBank, setDeviceBank] = useState<Uint8Array | null>(null);
   const [device, setDevice] = useState<DeviceInfo | null>(null);
   const [connected, setConnected] = useState(false);
   const [incompatibleDevice, setIncompatibleDevice] = useState<DeviceInfo | null>(null);
@@ -106,6 +110,7 @@ export function App() {
     source: AudioBufferSourceNode;
     startedAt: number;
     frameCount: number;
+    sampleRate: number;
   } | null>(null);
 
   useEffect(() => {
@@ -141,7 +146,7 @@ export function App() {
       const active = audioRef.current;
       if (!active) return;
       const elapsed = active.context.currentTime - active.startedAt;
-      const frame = Math.floor((elapsed * BANK_SAMPLE_RATE) % Math.max(1, active.frameCount));
+      const frame = Math.floor((elapsed * active.sampleRate) % Math.max(1, active.frameCount));
       setPlayheadFrame(frame);
       raf = window.requestAnimationFrame(tick);
     };
@@ -187,6 +192,7 @@ export function App() {
 
     try {
       setBusy(true);
+      setDeviceBank(null);
       clearDebugLog();
       setIncompatibleDevice(null);
       serial.setLogger(appendDebugLog);
@@ -200,7 +206,7 @@ export function App() {
         setIncompatibleDevice(info);
         setBankDirty(false);
         setProgress(0);
-        setStatus({ text: 'Firmware update required', kind: 'warn' });
+        setStatus({ text: 'Unsupported firmware metadata', kind: 'warn' });
         await serial.disconnect();
         serial.setLogger(null);
         return;
@@ -210,10 +216,12 @@ export function App() {
       setStatus({ text: 'Downloading', kind: 'idle' });
       const bank = await readBankWithProgress();
       if (bank) {
-        const parsed = parseBankBlob(bank);
-        setSamples(parsed.samples);
+        const snapshot = snapshotBankBlob(bank);
+        requireBankFormat(snapshot.bank.format, bankFormat(info.bankVersion));
+        setDeviceBank(snapshot.bytes);
+        setSamples(snapshot.bank.samples);
         setBankDirty(false);
-        setStatus({ text: `Loaded ${parsed.samples.length} samples from device`, kind: 'good' });
+        setStatus({ text: `Loaded ${snapshot.bank.samples.length} samples from device`, kind: 'good' });
       } else {
         setSamples([]);
         setBankDirty(false);
@@ -432,9 +440,9 @@ export function App() {
   }
 
   async function addFiles(fileList: FileList | File[]) {
-    if (!connected) {
+    if (!connected || !device) {
       setStatus({
-        text: incompatibleDevice ? 'Firmware update required before adding audio' : 'Connect to a pikocore before adding audio',
+        text: incompatibleDevice ? 'Compatible firmware required before adding audio' : 'Connect to a pikocore before adding audio',
         kind: 'warn',
       });
       return;
@@ -453,7 +461,7 @@ export function App() {
       const next: BankSample[] = [];
       for (const file of filesToProcess) {
         setStatus({ text: `Processing ${file.name}`, kind: 'idle' });
-        next.push(await decodeAndEncodeFile(file));
+        next.push(await decodeAndEncodeFile(file, bankFormat(device.bankVersion)));
       }
       setSamples((current) => [...current, ...next].slice(0, BANK_MAX_SAMPLES));
       setBankDirty(true);
@@ -481,7 +489,10 @@ export function App() {
       setBusy(true);
       stopPreview();
       setStatus({ text: 'Uploading', kind: 'idle' });
-      const blob = buildBankBlob(samples, device.capacityBytes);
+      const blob = buildBankBlob(samples, device.capacityBytes, bankFormat(device.bankVersion));
+      // A failed upload may leave a partial bank. Require a fresh Read before
+      // describing any later backup as the bank currently on the device.
+      setDeviceBank(null);
       const eta = new Estimation({ progress: 0, total: blob.length });
       let lastEtaUpdate = 0;
       setProgress(0);
@@ -519,16 +530,19 @@ export function App() {
     if (!connected || incompatibleDevice) return;
     try {
       setBusy(true);
+      setDeviceBank(null);
       stopPreview();
       setStatus({ text: 'Downloading', kind: 'idle' });
       const bank = await readBankWithProgress();
       const info = await serial.info();
       setDevice(info);
       if (bank) {
-        const parsed = parseBankBlob(bank);
-        setSamples(parsed.samples);
+        const snapshot = snapshotBankBlob(bank);
+        requireBankFormat(snapshot.bank.format, bankFormat(info.bankVersion));
+        setDeviceBank(snapshot.bytes);
+        setSamples(snapshot.bank.samples);
         setBankDirty(false);
-        setStatus({ text: `Read ${parsed.samples.length} samples`, kind: 'good' });
+        setStatus({ text: `Read ${snapshot.bank.samples.length} samples`, kind: 'good' });
       } else {
         setSamples([]);
         setBankDirty(false);
@@ -549,6 +563,7 @@ export function App() {
     if (!connected || incompatibleDevice) return;
     try {
       setBusy(true);
+      setDeviceBank(null);
       stopPreview();
       setStatus({ text: 'Erasing', kind: 'idle' });
       await serial.erase();
@@ -557,6 +572,32 @@ export function App() {
       setSamples([]);
       setBankDirty(false);
       setStatus({ text: 'Device bank erased', kind: 'good' });
+    } catch (error) {
+      setStatus({ text: errorMessage(error), kind: 'bad' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function saveDeviceBackup() {
+    if (!deviceBank || busy) return;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    saveBlob(new Blob([new Uint8Array(deviceBank)], { type: 'application/octet-stream' }), `pikocore-bank-${stamp}.pikobank`);
+    setStatus({ text: 'Saved bank from last Connect/Read (not unsaved list edits)', kind: 'good' });
+  }
+
+  async function openBankBackup(file: File) {
+    if (bankEditingDisabled || !device) return;
+    setBusy(true);
+    try {
+      // The target boards have at most 16 MiB flash. Reject oversized files
+      // before allocating them, and validate fully before replacing the list.
+      if (file.size > 16 * 1024 * 1024) throw new Error('Bank backup exceeds 16 MiB');
+      const parsed = parseBankBackup(new Uint8Array(await file.arrayBuffer()), device.capacityBytes, bankFormat(device.bankVersion));
+      stopPreview();
+      setSamples(parsed.samples);
+      setBankDirty(true);
+      setStatus({ text: `Opened ${parsed.samples.length} samples; device unchanged until Upload`, kind: 'good' });
     } catch (error) {
       setStatus({ text: errorMessage(error), kind: 'bad' });
     } finally {
@@ -622,7 +663,7 @@ export function App() {
     const context = new AudioContext();
     const pcm = croppedPcm(sample);
     const source = context.createBufferSource();
-    source.buffer = makePreviewBuffer(context, pcm);
+    source.buffer = makePreviewBuffer(context, pcm, sample.sampleRate);
     source.loop = true;
     source.connect(context.destination);
     const startedAt = context.currentTime;
@@ -630,7 +671,7 @@ export function App() {
     source.onended = () => {
       if (audioRef.current?.source === source) setPlayingId(null);
     };
-    audioRef.current = { context, source, startedAt, frameCount: pcm.length };
+    audioRef.current = { context, source, startedAt, frameCount: pcm.length, sampleRate: sample.sampleRate };
     setPlayingId(sample.id);
   }
 
@@ -663,7 +704,7 @@ export function App() {
           popover: {
             title: 'Download firmware',
             description:
-              "Download the latest v2 UF2 firmware if you haven't already. Use Boot to put pikocore in drive mode, then copy the UF2 to it.",
+              'These downloads are legacy PCM8 firmware, not the experimental PCM16 Core. Changing firmware may require replacing the sample bank. Do not update just to make a backup.',
             side: 'bottom',
             align: 'center',
           },
@@ -787,6 +828,31 @@ export function App() {
             Read
           </button>
           <button
+            onClick={saveDeviceBackup}
+            disabled={busy || deviceBank == null}
+            title="Save the exact bank last read by Connect/Read, without unsaved list edits"
+          >
+            <Download size={18} />
+            Save bank backup
+          </button>
+          <label
+            className={`button ${bankEditingDisabled ? 'disabled' : ''}`}
+            title="Open a bank backup in the sample list; nothing is written until Upload"
+          >
+            <FolderOpen size={18} />
+            Open bank backup
+            <input
+              type="file"
+              accept=".pikobank,.bin"
+              disabled={bankEditingDisabled}
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                if (file) void openBankBackup(file);
+                event.currentTarget.value = '';
+              }}
+            />
+          </label>
+          <button
             data-tour="erase"
             onClick={eraseDevice}
             disabled={!connected || incompatibleDevice != null || busy}
@@ -882,17 +948,17 @@ export function App() {
 
       {incompatibleDevice ? (
         <section className="firmware-warning" role="alert">
-          <strong>Firmware update required</strong>
+          <strong>Unsupported firmware metadata</strong>
           <p>
-            The connected pikocore firmware {incompatibleDevice.firmware ? `(${incompatibleDevice.firmware}) ` : ''}is too old for this
-            loader. Install the latest UF2 firmware to continue, then reload this website after the new firmware is uploaded.
-            Installing firmware will remove the pikocore's current samples. Stock samples can be found{' '}
+            The connected pikocore firmware {incompatibleDevice.firmware ? `(${incompatibleDevice.firmware}) ` : ''}does not advertise a
+            supported bank format. Use a matching loader or preserve original audio before changing firmware.
+            Do not update just to recover samples. Stock samples can be found{' '}
             <a href="https://drive.google.com/file/d/1PyBJkbb_NRL8k7lSmdfswb9TaqgYocIz/view?usp=sharing" target="_blank" rel="noreferrer">
               here
             </a>
             .
           </p>
-          <p>Required firmware: {requiredFirmwareLabel}. Use the UF2 selector and download button above.</p>
+          <p>Supported metadata: {requiredFirmwareLabel}. Bundled UF2 downloads are legacy PCM8, not experimental Core.</p>
         </section>
       ) : null}
 
@@ -936,6 +1002,9 @@ export function App() {
             {samples.length} sample{samples.length === 1 ? '' : 's'}
           </span>
           <span>{device ? `FW ${device.firmware}` : 'No device'}</span>
+          {device ? (
+            <span>{device.bankVersion === 3 ? 'PCM16 · 22.05 kHz · source levels' : 'PCM8 · 24 kHz · normalized imports'}</span>
+          ) : null}
         </div>
         <div className="meter">
           <div className={overCapacity ? 'over' : ''} style={{ width: `${usageRatio * 100}%` }} />
@@ -947,6 +1016,10 @@ export function App() {
           </>
         ) : null}
       </section>
+
+      {device?.bankVersion === 3 ? (
+        <p>Experimental PCM16 bank. The UF2 downloads above are legacy PCM8, not this Core build.</p>
+      ) : null}
 
       {debugOpen ? (
         <section className="debug-log">
@@ -977,7 +1050,7 @@ export function App() {
           event.preventDefault();
           if (!connected) {
             setStatus({
-              text: incompatibleDevice ? 'Firmware update required before adding audio' : 'Connect to a pikocore before adding audio',
+              text: incompatibleDevice ? 'Compatible firmware required before adding audio' : 'Connect to a pikocore before adding audio',
               kind: 'warn',
             });
             return;
@@ -1077,8 +1150,8 @@ function SampleRow({
               onChange={(event) => onUpdate({ beats: Number(event.target.value) || 1 })}
             />
           </label>
-          <span>{formatDuration(length)}</span>
-          <span>{formatBytes(length)}</span>
+          <span>{formatDuration(length, sample.sampleRate)}</span>
+          <span>{formatBytes(length * sample.pcm.BYTES_PER_ELEMENT)}</span>
         </div>
       </div>
       <Waveform sample={sample} playheadFrame={playheadFrame} theme={theme} />
@@ -1146,7 +1219,7 @@ function Waveform({
       let min = 0;
       let max = 0;
       for (let i = start; i < end; i++) {
-        const value = (sample.pcm[i] - 128) / 128;
+        const value = pcmToFloat(sample.pcm, i);
         min = Math.min(min, value);
         max = Math.max(max, value);
       }
@@ -1211,8 +1284,8 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function formatDuration(frames: number): string {
-  return `${(frames / BANK_SAMPLE_RATE).toFixed(2)} s`;
+function formatDuration(frames: number, sampleRate: number): string {
+  return `${(frames / sampleRate).toFixed(2)} s`;
 }
 
 function formatEta(ms: number): string {

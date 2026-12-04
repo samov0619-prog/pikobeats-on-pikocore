@@ -11,6 +11,30 @@ permissions:
   contents: read
 
 jobs:
+  audio-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v6.0.3
+      - name: Configure host audio tests
+        run: cmake -S . -B build-audio-tests -DPIKO_HOST_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+      - name: Build host audio tests
+        run: cmake --build build-audio-tests
+      - name: Test PCM renderer
+        run: ctest --test-dir build-audio-tests --output-on-failure
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test loader and firmware bank compatibility
+        working-directory: web
+        env:
+          PIKO_BANK_TEST_DIR: ${{ github.workspace }}/build-audio-tests/tests
+        run: |
+          npm ci
+          npm test
+          npm run build
+
   build:
     runs-on: ubuntu-24.04
 
@@ -41,3 +65,8 @@ jobs:
 
       - name: Build uf2
         run: make build
+
+      - name: Build experimental clean renderer
+        run: |
+          cmake -S . -B build -DPIKO_CLEAN_AUDIO=ON
+          cmake --build build

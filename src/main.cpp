@@ -50,6 +50,7 @@
 #include "tusb.h"
 
 #include "PikoAudioBank.h"
+#include "PikoPcm.h"
 #include "PikoSampleManager.h"
 #include "doth/button.h"
 #include "doth/delaytime.h"
@@ -153,13 +154,17 @@ MidiOut *midiout;
 Onewiremidi *onewiremidi;
 
 // ------------------------------------------------------------------ voices
+#if PIKO_CLEAN_AUDIO
+using voice_t = piko_pcm::Voice;
+#else
 struct voice_t {
   uint16_t sample;
   uint16_t level;            // 0..1000
-  uint32_t sampleindex;      // 20:12 fixed point
+  uint32_t sampleindex;      // 20:12 fixed point (legacy path)
   uint16_t sampleincrement;  // 1:12 fixed point (4096 = native)
   bool isPlaying;
 };
+#endif
 voice_t voice[NUM_VOICES];
 
 // ------------------------------------------------------------------ tracks
@@ -242,6 +247,7 @@ bool do_mute = false;
 
 uint32_t audio_div = 0;
 uint8_t audio_now = 128;
+static constexpr uint8_t AUDIO_SILENCE = PIKO_CLEAN_AUDIO ? 125 : 128;
 
 #define CLOCK_INPUT_CLOCK 0
 #define CLOCK_INPUT_MIDI 1
@@ -404,6 +410,21 @@ static void init_distortion_tables() {
 // 8-voice one-shot mixer, interpolation, original PikoBeats loudness, +FX.
 // =====================================================================
 static inline void render_audio_frame() {
+#if PIKO_CLEAN_AUDIO
+  // Native PCM16 adapter. No legacy FX or FX state can enter this path.
+  struct Bank {
+    uint32_t count() const { return piko_audio_sample_count(); }
+    uint32_t length(uint16_t sample) const { return piko_raw_len(sample); }
+    int16_t read(uint16_t sample, uint32_t frame) const {
+      return piko_pcm_val(sample, frame);
+    }
+  };
+  static_assert(NUM_VOICES == piko_pcm::kMaxVoices, "Update mixer range proof");
+  static_assert(LEVEL_MAX == piko_pcm::kLevelOne, "Track gain units must agree");
+  static_assert(MASTER_MAX == piko_pcm::kMasterOne, "Master gain units must agree");
+  const int32_t mix = piko_pcm::render_mix(voice, Bank{}, master_volume);
+  audio_now = piko_pcm::to_pwm(piko_pcm::clip(mix), 250);
+#else
   const uint32_t count = piko_audio_sample_count();
   int32_t mix = 0;
   int32_t reverb_send = 0;
@@ -465,6 +486,7 @@ static inline void render_audio_frame() {
   if (output < -127) output = -127;
 
   audio_now = (uint8_t)(128 + output);
+#endif
 }
 
 // =====================================================================
@@ -477,12 +499,12 @@ void pwm_interrupt_handler() {
   const uint32_t interrupt_state = spin_lock_blocking(state_lock);
 
   if (piko_audio_bank_mutating() || piko_audio_sample_count() == 0) {
-    pwm_set_gpio_level(AUDIO_PIN, 128);
+    pwm_set_gpio_level(AUDIO_PIN, AUDIO_SILENCE);
     spin_unlock(state_lock, interrupt_state);
     return;
   }
   if ((!do_sync_play && is_syncing) || do_mute) {
-    pwm_set_gpio_level(AUDIO_PIN, 128);
+    pwm_set_gpio_level(AUDIO_PIN, AUDIO_SILENCE);
     spin_unlock(state_lock, interrupt_state);
     return;
   }
@@ -771,7 +793,7 @@ int main(void) {
   pwm_config_set_clkdiv(&config, 1.0f);
   pwm_config_set_wrap(&config, 250);
   pwm_init(audio_pin_slice, &config, true);
-  pwm_set_gpio_level(AUDIO_PIN, 0);
+  pwm_set_gpio_level(AUDIO_PIN, PIKO_CLEAN_AUDIO ? AUDIO_SILENCE : 0);
 
   gpio_init(LED_PIN);
   gpio_set_dir(LED_PIN, GPIO_OUT);
