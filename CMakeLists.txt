@@ -10,7 +10,12 @@ if(PIKO_HOST_TESTS)
 	return()
 endif()
 
-option(PIKO_CLEAN_AUDIO "Use experimental PCM16 renderer/bank (DMA output still pending)" OFF)
+option(PIKO_CLEAN_AUDIO "Use experimental clean PCM16 bank/renderer and PWM DMA output" OFF)
+option(PIKO_USB_CONTROL "Enable RAM-only CDC parameter control for clean audio tests" OFF)
+if(PIKO_USB_CONTROL AND NOT PIKO_CLEAN_AUDIO)
+	message(FATAL_ERROR "PIKO_USB_CONTROL requires PIKO_CLEAN_AUDIO")
+endif()
+set(PIKO_AUDIO_RENDER_GUARD_FRAMES 32 CACHE STRING "Clean audio render deadline margin (0..32 frames); tune on hardware")
 
 if(NOT PICO_SDK_PATH)
 	if(DEFINED ENV{PICO_SDK_PATH})
@@ -40,6 +45,8 @@ pico_sdk_init()
 add_executable(${PROJECT_NAME} 
 	${CMAKE_CURRENT_LIST_DIR}/src/main.cpp
 	${CMAKE_CURRENT_LIST_DIR}/src/PikoAudioBank.cpp
+	${CMAKE_CURRENT_LIST_DIR}/src/PikoAudioOutput.cpp
+	${CMAKE_CURRENT_LIST_DIR}/src/PikoSyncOutput.cpp
 	${CMAKE_CURRENT_LIST_DIR}/src/PikoSampleManager.cpp
 	${CMAKE_CURRENT_LIST_DIR}/doth/WS2812.cpp 
 	${CMAKE_CURRENT_LIST_DIR}/doth/usb_descriptors.c
@@ -77,6 +84,8 @@ include(target_compile_definitions.cmake)
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
 	PIKO_CLEAN_AUDIO=$<BOOL:${PIKO_CLEAN_AUDIO}>
+	PIKO_USB_CONTROL=$<BOOL:${PIKO_USB_CONTROL}>
+	PIKO_AUDIO_RENDER_GUARD_FRAMES=${PIKO_AUDIO_RENDER_GUARD_FRAMES}
 	PIKO_FIRMWARE_RESERVE=524288u
 	PICO_STDIO_USB_CONNECTION_WITHOUT_DTR=1
 	USBD_MANUFACTURER="infinitedigits"

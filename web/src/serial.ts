@@ -164,7 +164,7 @@ export class PikocoreSerial {
           return;
         }
         try {
-          await this.waitForData(Math.max(1, deadline - Date.now()));
+          await this.waitForNewData(this.readBuffer.length, Math.max(1, deadline - Date.now()));
         } catch (_) {
           const lateIndex = findSequence(this.readBuffer, marker);
           if (lateIndex >= 0) {
@@ -192,6 +192,14 @@ export class PikocoreSerial {
     if (!skipSync) await this.sync();
     await this.writeString('B');
     return this.readInfoPayload();
+  }
+
+  async audioStats(): Promise<string> {
+    await this.sync();
+    await this.writeString('D');
+    const line = await this.waitForLine(COMMAND_TIMEOUT_MS);
+    if (!line.startsWith('AUDIO ')) throw new Error(`Unexpected audio stats: ${line}`);
+    return line;
   }
 
   async stopAudio(skipSync = false): Promise<void> {
@@ -381,7 +389,9 @@ export class PikocoreSerial {
       }
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new Error('Timed out waiting for serial line');
-      await this.waitForData(remaining);
+      // A partial line is already buffered: wait for growth, not non-emptiness.
+      // Otherwise resolved promises spin in microtasks and starve USB reads.
+      await this.waitForNewData(this.readBuffer.length, remaining);
     }
   }
 

@@ -1,10 +1,14 @@
 #include "PikoAudioBank.h"
+#include "PikoAudioOutput.h"
 
 #include <string.h>
 
 #include "hardware/flash.h"
 #include "hardware/sync.h"
 #include "pico/multicore.h"
+#if PIKO_CLEAN_AUDIO
+#include "pico/mutex.h"
+#endif
 
 #ifndef XIP_BASE
 #define XIP_BASE 0x10000000u
@@ -20,7 +24,11 @@ uint32_t flash_total_bytes = PIKO_COMPILED_FLASH_TOTAL_BYTES;
 uint32_t audio_capacity_bytes = 0;
 bool bank_valid = false;
 volatile bool bank_mutating = false;
+#if PIKO_CLEAN_AUDIO
+mutex_t flash_write_lock;
+#else
 critical_section_t flash_write_lock;
+#endif
 
 const PikoBankHeader* flash_header() {
   return reinterpret_cast<const PikoBankHeader*>(XIP_BASE + PIKO_AUDIO_FLASH_OFFSET);
@@ -70,7 +78,11 @@ uint32_t clamp_sample_index(uint32_t sample_index) {
 }  // namespace
 
 void piko_audio_bank_init() {
+#if PIKO_CLEAN_AUDIO
+  mutex_init(&flash_write_lock);
+#else
   critical_section_init(&flash_write_lock);
+#endif
   multicore_lockout_victim_init();
   const uint32_t detected_flash_total_bytes = detect_flash_total_bytes();
   flash_total_bytes = detected_flash_total_bytes < PIKO_COMPILED_FLASH_TOTAL_BYTES
@@ -81,7 +93,14 @@ void piko_audio_bank_init() {
 }
 
 uint32_t piko_flash_write_begin() {
+#if PIKO_CLEAN_AUDIO
+  // Wait with IRQs enabled: the other core may be waiting for our FIFO
+  // lockout acknowledgement. A spin critical section here can deadlock it.
+  mutex_enter_blocking(&flash_write_lock);
+  piko_audio_output_pause(PIKO_AUDIO_PAUSE_FLASH, true);
+#else
   critical_section_enter_blocking(&flash_write_lock);
+#endif
   multicore_lockout_start_blocking();
   return save_and_disable_interrupts();
 }
@@ -89,7 +108,12 @@ uint32_t piko_flash_write_begin() {
 void piko_flash_write_end(uint32_t interrupt_state) {
   restore_interrupts(interrupt_state);
   multicore_lockout_end_blocking();
+#if PIKO_CLEAN_AUDIO
+  piko_audio_output_pause(PIKO_AUDIO_PAUSE_FLASH, false);
+  mutex_exit(&flash_write_lock);
+#else
   critical_section_exit(&flash_write_lock);
+#endif
 }
 
 void piko_audio_bank_rescan() {
@@ -125,12 +149,21 @@ bool piko_audio_bank_valid() {
 }
 
 bool piko_audio_bank_mutating() {
+#if PIKO_CLEAN_AUDIO
+  return __atomic_load_n(&bank_mutating, __ATOMIC_ACQUIRE);
+#else
   return bank_mutating;
+#endif
 }
 
 void piko_audio_bank_set_mutating(bool mutating) {
+#if PIKO_CLEAN_AUDIO
+  __atomic_store_n(&bank_mutating, mutating, __ATOMIC_RELEASE);
+  piko_audio_output_pause(PIKO_AUDIO_PAUSE_BANK, mutating);
+#else
   bank_mutating = mutating;
   __asm volatile("dmb" ::: "memory");
+#endif
 }
 
 uint32_t piko_audio_sample_count() {

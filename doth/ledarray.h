@@ -68,7 +68,7 @@ class LEDArray {
   void SetBinary(uint8_t v) {
     uint8_t j = 0;
     for (uint8_t i = 128; i > 0; i = i / 2) {
-      vals[j] = 255 * (v & i);
+      vals[j] = (v & i) ? 255 : 0;
       j++;
     }
   }

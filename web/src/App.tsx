@@ -624,6 +624,21 @@ export function App() {
     }
   }
 
+  async function readAudioStats() {
+    if (!connected || device?.bankVersion !== 3 || busy) return;
+    setBusy(true);
+    try {
+      const text = await serial.audioStats();
+      appendDebugLog(text);
+      setDebugOpen(true);
+      setStatus({ text, kind: 'good' });
+    } catch (error) {
+      setStatus({ text: errorMessage(error), kind: 'bad' });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function updateSample(id: string, patch: Partial<BankSample>) {
     setSamples((current) => current.map((sample) => (sample.id === id ? { ...sample, ...patch } : sample)));
     if (connected) setBankDirty(true);
@@ -1018,7 +1033,10 @@ export function App() {
       </section>
 
       {device?.bankVersion === 3 ? (
-        <p>Experimental PCM16 bank. The UF2 downloads above are legacy PCM8, not this Core build.</p>
+        <div>
+          <p>Experimental PCM16 bank. The UF2 downloads above are legacy PCM8, not this Core build.</p>
+          <button onClick={() => void readAudioStats()} disabled={busy}>Read audio stats</button>
+        </div>
       ) : null}
 
       {debugOpen ? (

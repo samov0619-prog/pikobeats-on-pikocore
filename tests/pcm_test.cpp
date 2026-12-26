@@ -64,7 +64,10 @@ void one_shots() {
   v.sample = 1;
   check(piko_pcm::render_voice(v, short_bank) == 0 && !v.isPlaying, "empty sample");
   v = playing();
-  v.sample = 2;
+  // Keep the invalid-index guard a runtime test. GCC 15 -O3 otherwise warns
+  // about speculative inlining into an unreachable vector::at(2) below it.
+  volatile uint16_t invalid_sample = 2;
+  v.sample = invalid_sample;
   check(piko_pcm::render_voice(v, short_bank) == 0 && !v.isPlaying, "invalid sample index");
   v = playing(1000, 0);
   check(piko_pcm::render_voice(v, bank) == 0 && !v.isPlaying, "invalid zero increment");

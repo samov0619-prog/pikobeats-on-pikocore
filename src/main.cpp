@@ -10,11 +10,11 @@
 //   - level 0..1000, pitch -1..+1 octave, BPM 50..305 with binary LED readout
 //   - the original interpolating mixer loudness, step clock OUT on GPIO 21
 //
-// KEPT from official pikocore (unchanged where it matters):
-//   - 248 MHz / PWM wrap=250 / clkdiv=1 bring-up  -> PWM IRQ ~988 kHz
-//   - SYNC IN : external clock on CLOCK_PIN + the exact BPM-from-clock formula,
-//     RunningAverage, soft_sync/is_syncing/do_sync_play, and MIDI clock (onewiremidi)
-//   - SYNC OUT: TriggerOut on TRIGO_PIN(21) - same Init/Trigger()/Update() as stock
+// TIMING BACKENDS:
+//   - legacy: 248 MHz / PWM wrap=250 / clkdiv=1 -> PWM IRQ ~988 kHz
+//   - experimental clean: 133 MHz, PCM16 DMA timer + independent PWM ~48 kHz
+//   - SYNC IN: legacy empirical formula; clean microsecond clock intervals
+//   - SYNC OUT: legacy TriggerOut; clean 10 ms deadline on TRIGO_PIN(21)
 //   - PikoAudioBank/PikoSampleManager as the drum kit (USB-loadable, up to 128 samples)
 //
 // ADDED pikocore extras (only on SHIFT pages, so the core UX is untouched):
@@ -50,8 +50,16 @@
 #include "tusb.h"
 
 #include "PikoAudioBank.h"
+#include "PikoAudioOutput.h"
 #include "PikoPcm.h"
 #include "PikoSampleManager.h"
+#include "PikoTiming.h"
+#include "PikoSequencer.h"
+#include "PikoSyncOutput.h"
+#include "PikoLedReadout.h"
+#if PIKO_USB_CONTROL
+#include "PikoUsbControl.h"
+#endif
 #include "doth/button.h"
 #include "doth/delaytime.h"
 #include "doth/distortion.h"
@@ -70,7 +78,11 @@
 #endif
 
 // ------------------------------------------------------------------ constants
-#define CLOCK_RATE 248000  // kHz -> 248 MHz (do NOT change: sync calibration)
+#if PIKO_CLEAN_AUDIO
+#define CLOCK_RATE 133000
+#else
+#define CLOCK_RATE 248000  // legacy sync calibration depends on this clock
+#endif
 #define NUM_BUTTONS 8
 #define NUM_KNOBS 3
 #define NUM_VOICES 8
@@ -247,12 +259,95 @@ bool do_mute = false;
 
 uint32_t audio_div = 0;
 uint8_t audio_now = 128;
-static constexpr uint8_t AUDIO_SILENCE = PIKO_CLEAN_AUDIO ? 125 : 128;
+static constexpr uint8_t AUDIO_SILENCE = 128;  // legacy backend only
 
 #define CLOCK_INPUT_CLOCK 0
 #define CLOCK_INPUT_MIDI 1
 volatile bool clock_input_ittybittymidi = false;
 spin_lock_t *state_lock;
+
+#if PIKO_CLEAN_AUDIO
+spin_lock_t* clean_input_lock;
+piko_sequence::Events<64> clean_inputs;
+piko_sequence::Transport clean_transport;
+bool clean_requested_mute = false, clean_requested_midi = false;
+uint16_t clean_stream_bpm = 120;
+bool clean_stream_mute = false, clean_stream_midi = false;
+uint32_t clean_input_dropped = 0, clean_late_events = 0;
+uint32_t clean_max_late_us = 0, clean_output_dropped = 0;
+bool clean_input_overflow = false;
+
+static void capture_clean(piko_sequence::Kind kind, uint16_t value = 0) {
+  const uint32_t epoch = piko_audio_output_running_epoch();
+  const piko_sequence::Event event{time_us_32(), kind, value, epoch};
+  if (clean_input_lock == nullptr || epoch == 0) return;
+  const uint32_t ints = spin_lock_blocking(clean_input_lock);
+  if (!clean_inputs.push(event)) {
+    __atomic_fetch_add(&clean_input_dropped, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&clean_input_overflow, true, __ATOMIC_RELEASE);
+  }
+  spin_unlock(clean_input_lock, ints);
+}
+
+static void clean_audio_started() {
+  clean_stream_bpm = bpm_set;
+  clean_stream_mute = __atomic_load_n(&clean_requested_mute, __ATOMIC_ACQUIRE);
+  clean_stream_midi = __atomic_load_n(&clean_requested_midi, __ATOMIC_ACQUIRE);
+}
+
+static void clean_gpio_irq(uint gpio, uint32_t events) {
+  if (gpio == CLOCK_PIN && (events & GPIO_IRQ_EDGE_FALL) &&
+      !__atomic_load_n(&clean_requested_midi, __ATOMIC_ACQUIRE) &&
+      piko_audio_output_running_epoch() != 0)
+    capture_clean(piko_sequence::Kind::Analog);
+}
+
+static void clean_midi_irq() {
+  // Timestamp each decoded byte in the RX IRQ, not in the UI polling loop.
+  // The byte completion itself follows the MIDI wire start by its fixed baud time.
+  while (!pio_sm_is_rx_fifo_empty(onewiremidi->pio, onewiremidi->sm)) {
+    if (__atomic_load_n(&clean_requested_midi, __ATOMIC_ACQUIRE) &&
+        piko_audio_output_running_epoch() != 0)
+      Onewiremidi_receive(onewiremidi);
+    else pio_sm_get(onewiremidi->pio, onewiremidi->sm);
+  }
+}
+
+PikoSyncEvent clean_pending_out[64];
+size_t clean_pending_out_count = 0;
+
+static void clean_out_fired(const PikoSyncEvent& out) {
+  step = out.phase / PHASES_PER_STEP;
+  substep = out.phase % PHASES_PER_STEP;
+  if (substep == 0) {
+    beat_num_total++;
+    beat_led = 1 - beat_led;
+    gpio_put(LED_PIN, beat_led);
+  }
+  for (uint8_t v = 0; v < NUM_VOICES; ++v)
+    if (out.mask & (1u << v))
+      piko_sample_manager_midi_note(out.notes[v], out.velocities[v]);
+}
+
+static void stage_clean_out(uint8_t phase, uint8_t mask, uint32_t due,
+                            uint32_t epoch, const voice_t* voices) {
+  if (clean_pending_out_count == 64) {
+    __atomic_fetch_add(&clean_output_dropped, 1, __ATOMIC_RELAXED);
+    return;
+  }
+  auto& out = clean_pending_out[clean_pending_out_count++];
+  out = {};
+  out.epoch = epoch;
+  out.phase = phase;
+  out.mask = mask;
+  out.due_us = due;
+  for (uint8_t v = 0; v < NUM_VOICES; ++v) {
+    out.notes[v] = midi_notes_set[v];
+    out.velocities[v] = voices[v].level >> 3;
+  }
+}
+
+#endif
 
 // =====================================================================
 // HELPERS
@@ -335,13 +430,20 @@ static inline int32_t render_delay_wet(int32_t input) {
 static inline void trigger_voice(uint8_t v) {
   voice[v].sampleindex = 0;
   voice[v].isPlaying = true;
+#if PIKO_CLEAN_AUDIO
+  piko_sample_manager_midi_note(midi_notes_set[v], voice[v].level >> 3);
+#else
   MidiOut_on(midiout, midi_notes_set[v], (uint8_t)(voice[v].level >> 3));  // 0..125
+#endif
 }
 
 void param_set_bpm(uint16_t bpm) {
   if (bpm < BPM_MIN) bpm = BPM_MIN;
   if (bpm > BPM_MAX) bpm = BPM_MAX;
   bpm_set = bpm;
+#if PIKO_CLEAN_AUDIO
+  capture_clean(piko_sequence::Kind::Tempo, bpm);
+#endif
   beat_thresh = (uint32_t)(STEP_IRQ_NUM / bpm / PHASES_PER_STEP);
   if (beat_thresh == 0) beat_thresh = 1;
 }
@@ -406,11 +508,11 @@ static void init_distortion_tables() {
 }
 
 // =====================================================================
-// AUDIO RENDER (PWM IRQ, every AUDIO_DIV-th call)
-// 8-voice one-shot mixer, interpolation, original PikoBeats loudness, +FX.
+// AUDIO RENDER: buffered PCM16 in clean builds, legacy PWM IRQ +FX otherwise.
 // =====================================================================
-static inline void render_audio_frame() {
 #if PIKO_CLEAN_AUDIO
+static void render_pcm_block(int16_t* frames, size_t count, const PikoAudioBlock& block) {
+  clean_pending_out_count = 0;
   // Native PCM16 adapter. No legacy FX or FX state can enter this path.
   struct Bank {
     uint32_t count() const { return piko_audio_sample_count(); }
@@ -422,9 +524,72 @@ static inline void render_audio_frame() {
   static_assert(NUM_VOICES == piko_pcm::kMaxVoices, "Update mixer range proof");
   static_assert(LEVEL_MAX == piko_pcm::kLevelOne, "Track gain units must agree");
   static_assert(MASTER_MAX == piko_pcm::kMasterOne, "Master gain units must agree");
-  const int32_t mix = piko_pcm::render_mix(voice, Bank{}, master_volume);
-  audio_now = piko_pcm::to_pwm(piko_pcm::clip(mix), 250);
+  static uint32_t epoch = 0;
+  static piko_sequence::RenderCursor cursor;
+  const bool reset = epoch != block.epoch;
+  if (reset) {
+    epoch = block.epoch;
+    const uint32_t ints = spin_lock_blocking(clean_input_lock);
+    clean_inputs.retain_epoch(epoch);
+    spin_unlock(clean_input_lock, ints);
+    const uint32_t stream_start_us = (block.input_time_q32 +
+        block.us_per_frame_q32 * block.silent_prefix_frames) >> 32;
+    cursor.reset(epoch, stream_start_us);
+    const bool was_external = clean_transport.external();
+    clean_transport.reset(stream_start_us, clean_stream_bpm,
+        clean_stream_midi, !clean_stream_mute, was_external);
+    for (auto& v : voice) v.isPlaying = false;
+  }
+  // Voice/track configuration and cursors have a single owner: core0 foreground.
+  // No state lock or IRQ mask covers PCM reads, mixing or block conversion.
+  const bool bank_ready = !piko_audio_bank_mutating() && piko_audio_sample_count() != 0;
+  if (__atomic_exchange_n(&clean_input_overflow, false, __ATOMIC_ACQ_REL)) {
+    const uint32_t ints = spin_lock_blocking(clean_input_lock);
+    clean_inputs.clear();
+    spin_unlock(clean_input_lock, ints);
+    const uint32_t now = block.input_time_q32 >> 32;
+    clean_transport.event({now, piko_sequence::Kind::Stop}, now, [](uint8_t) {});
+    __atomic_store_n(&clean_requested_mute, true, __ATOMIC_RELEASE);
+  }
+  auto emit = [&](uint8_t phase, size_t i) {
+    if (!bank_ready) return;
+    const uint32_t output_us =
+        (block.input_time_q32 + block.us_per_frame_q32 * (i + block.latency_frames)) >> 32;
+    uint8_t mask = 0;
+    for (uint8_t v = 0; v < NUM_VOICES; ++v) {
+      if (!track_triggers_at(v, phase)) continue;
+      voice[v].sampleindex = 0;
+      voice[v].isPlaying = true;
+      mask |= 1u << v;
+    }
+    stage_clean_out(phase, mask, output_us, block.epoch, voice);
+  };
+  auto source = [&](uint32_t us, piko_sequence::Event& event) {
+    const uint32_t ints = spin_lock_blocking(clean_input_lock);
+    const bool found = clean_inputs.pop_due(us, event);
+    spin_unlock(clean_input_lock, ints);
+    return found;
+  };
+  auto note = [&](uint8_t index) {
+    auto& v = voice[index % NUM_VOICES];
+    v.sampleindex = 0;
+    v.isPlaying = true;
+  };
+  const auto timing = cursor.render(clean_transport, block.input_time_q32,
+      block.us_per_frame_q32, count, source, emit, note, [&](size_t i) {
+    frames[i] = i >= block.silent_prefix_frames && bank_ready && clean_transport.running()
+        ? piko_pcm::clip(piko_pcm::render_mix(voice, Bank{}, master_volume)) : 0;
+  }, bank_ready, block.silent_prefix_frames);
+  __atomic_fetch_add(&clean_late_events, timing.late_events, __ATOMIC_RELAXED);
+  if (timing.max_late_us > __atomic_load_n(&clean_max_late_us, __ATOMIC_RELAXED))
+    __atomic_store_n(&clean_max_late_us, timing.max_late_us, __ATOMIC_RELAXED);
+  bpm_set = clean_transport.bpm();
+  clock_input_ittybittymidi = clean_transport.midi();
+  is_syncing = clean_transport.external();
+  do_sync_play = clean_transport.running();
+}
 #else
+static inline void render_audio_frame() {
   const uint32_t count = piko_audio_sample_count();
   int32_t mix = 0;
   int32_t reverb_send = 0;
@@ -486,13 +651,50 @@ static inline void render_audio_frame() {
   if (output < -127) output = -127;
 
   audio_now = (uint8_t)(128 + output);
-#endif
 }
+#endif
+
+// One musical phase. Both timing backends use the same patterns and B mapping.
+#if !PIKO_CLEAN_AUDIO
+static void sequence_phase(bool resync, bool reset_step) {
+  bool on_step = false;
+  if (reset_step) {
+    step = 0;
+    substep = 0;
+    beat_num_total = 0;
+    on_step = true;
+  } else if (resync) {
+    step = (uint8_t)((step + 1) & (NUM_STEPS - 1));
+    substep = 0;
+    on_step = true;
+  } else {
+    substep++;
+    if (substep == PHASES_PER_STEP) {
+      substep = 0;
+      step = (uint8_t)((step + 1) & (NUM_STEPS - 1));
+      on_step = true;
+    }
+  }
+  if (on_step) {
+    if (reset_step) beat_led = 1;
+    else {
+      beat_num_total++;
+      beat_led = 1 - beat_led;
+    }
+    gpio_put(LED_PIN, beat_led);
+    output_trigger.Trigger();
+  }
+  const uint8_t phase = (uint8_t)(step * PHASES_PER_STEP + substep);
+  for (uint8_t v = 0; v < NUM_VOICES; v++)
+    if (track_triggers_at(v, phase)) trigger_voice(v);
+}
+#endif
 
 // =====================================================================
 // PWM INTERRUPT - 64 timing phases per bar. Sync OUT remains one pulse per
 // original 16th-note step, while each track can trigger between those pulses.
 // =====================================================================
+#if !PIKO_CLEAN_AUDIO
 void pwm_interrupt_handler() {
   pwm_clear_irq(pwm_gpio_to_slice_num(AUDIO_PIN));
 
@@ -514,42 +716,9 @@ void pwm_interrupt_handler() {
     const bool resync = soft_sync;
     soft_sync = false;
     beat_counter = 0;
-    bool on_step = false;
-    bool reset_step = false;
-    if (btn_reset) {
-      btn_reset = 0;
-      step = 0;
-      substep = 0;
-      beat_num_total = 0;
-      on_step = true;
-      reset_step = true;
-    } else if (resync) {
-      step = (uint8_t)((step + 1) & (NUM_STEPS - 1));
-      substep = 0;
-      on_step = true;
-    } else {
-      substep++;
-      if (substep == PHASES_PER_STEP) {
-        substep = 0;
-        step = (uint8_t)((step + 1) & (NUM_STEPS - 1));
-        on_step = true;
-      }
-    }
-    if (on_step) {
-      if (reset_step) {
-        beat_led = 1;
-      } else {
-        beat_num_total++;
-        beat_led = 1 - beat_led;
-      }
-      gpio_put(LED_PIN, beat_led);
-      output_trigger.Trigger();  // <<< SYNC OUT: one pulse per 16th note
-    }
-
-    const uint8_t phase = (uint8_t)(step * PHASES_PER_STEP + substep);
-    for (uint8_t v = 0; v < NUM_VOICES; v++) {
-      if (track_triggers_at(v, phase)) trigger_voice(v);
-    }
+    const bool reset_step = btn_reset;
+    btn_reset = false;
+    sequence_phase(resync, reset_step);
   }
 
   audio_div++;
@@ -560,16 +729,24 @@ void pwm_interrupt_handler() {
   }
   spin_unlock(state_lock, interrupt_state);
 }
+#endif
 
 // =====================================================================
 // transport + MIDI sync-in callbacks (kept from official)
 // =====================================================================
-void do_stop_everything() { do_mute = true; }
-void do_start_everything() {
+#if !PIKO_CLEAN_AUDIO
+static void stop_transport_locked() { do_mute = true; }
+static void start_transport_locked() {
   is_syncing = false;
   syncing_clicks = 0;
   btn_reset = true;
   do_mute = false;
+}
+void do_stop_everything() {
+  stop_transport_locked();
+}
+void do_start_everything() {
+  start_transport_locked();
 }
 
 uint32_t midi_last_time = 0;
@@ -592,7 +769,7 @@ void midi_note_on(uint8_t note, uint8_t velocity) {
 }
 void midi_start() {
   const uint32_t interrupt_state = spin_lock_blocking(state_lock);
-  do_start_everything();
+  start_transport_locked();
   soft_sync = false; btn_reset = false;
   midi_timing_count = 24 * MIDI_RESET_EVERY_BEAT - 1;
   spin_unlock(state_lock, interrupt_state);
@@ -600,7 +777,7 @@ void midi_start() {
 void midi_continue() { midi_start(); }
 void midi_stop() {
   const uint32_t interrupt_state = spin_lock_blocking(state_lock);
-  do_stop_everything();
+  stop_transport_locked();
   soft_sync = false; btn_reset = false;
   midi_timing_count = 24 * MIDI_RESET_EVERY_BEAT - 1;
   spin_unlock(state_lock, interrupt_state);
@@ -631,7 +808,36 @@ void midi_timing() {
   midi_last_time = now_time;
   spin_unlock(state_lock, interrupt_state);
 }
+#else
+void do_stop_everything() {
+  __atomic_store_n(&clean_requested_mute, true, __ATOMIC_RELEASE);
+  capture_clean(piko_sequence::Kind::Stop);
+}
+void do_start_everything() {
+  __atomic_store_n(&clean_requested_mute, false, __ATOMIC_RELEASE);
+  capture_clean(piko_sequence::Kind::Start);
+}
+void midi_note_off(uint8_t) {}
+void midi_note_on(uint8_t note, uint8_t velocity) {
+  (void)note; (void)velocity;
+#if MIDI_NOTE_KEY == 1
+  capture_clean(piko_sequence::Kind::Note, note % NUM_VOICES);
+#endif
+}
+void midi_start() {
+  __atomic_store_n(&clean_requested_mute, false, __ATOMIC_RELEASE);
+  capture_clean(piko_sequence::Kind::MidiStart);
+}
+void midi_continue() { midi_start(); }
+void midi_stop() { do_stop_everything(); }
+void midi_timing() { capture_clean(piko_sequence::Kind::MidiClock); }
+#endif
+
 void reset_clock_input_state() {
+#if PIKO_CLEAN_AUDIO
+  __atomic_store_n(&clean_requested_midi, clock_input_ittybittymidi, __ATOMIC_RELEASE);
+  capture_clean(piko_sequence::Kind::Mode, clock_input_ittybittymidi);
+#else
   syncing_clicks = 0;
   is_syncing = false;
   do_sync_play = false;
@@ -643,19 +849,40 @@ void reset_clock_input_state() {
   midi_delta_sum = 0;
   midi_delta_count = 0;
   midi_timing_count = 24 * MIDI_RESET_EVERY_BEAT - 1;
+#endif
 }
 
 bool piko_clock_input_ittybittymidi() {
+#if PIKO_CLEAN_AUDIO
+  return __atomic_load_n(&clean_requested_midi, __ATOMIC_ACQUIRE);
+#else
   return clock_input_ittybittymidi;
+#endif
 }
 
+#if PIKO_CLEAN_AUDIO
+piko_sequence::Stats piko_sequence_stats() {
+  const auto output = piko_sync_output_stats();
+  return {__atomic_load_n(&clean_input_dropped, __ATOMIC_RELAXED),
+          __atomic_load_n(&clean_late_events, __ATOMIC_RELAXED),
+          __atomic_load_n(&clean_max_late_us, __ATOMIC_RELAXED),
+          __atomic_load_n(&clean_output_dropped, __ATOMIC_RELAXED) + output.dropped,
+          output.max_late_us};
+}
+#endif
+
 bool piko_set_clock_input_ittybittymidi(bool enabled) {
+#if PIKO_CLEAN_AUDIO
+  if (__atomic_exchange_n(&clean_requested_midi, enabled, __ATOMIC_ACQ_REL) != enabled)
+    capture_clean(piko_sequence::Kind::Mode, enabled);
+#else
   const uint32_t interrupt_state = spin_lock_blocking(state_lock);
   if (clock_input_ittybittymidi != enabled) {
     clock_input_ittybittymidi = enabled;
     reset_clock_input_state();
   }
   spin_unlock(state_lock, interrupt_state);
+#endif
   return true;
 }
 
@@ -669,7 +896,7 @@ static void pack_save(uint8_t *save_data) {
   save_data[SAVE_MASTER] = (uint8_t)(master_volume >> 3);
   save_data[SAVE_FILTER] = filter_fc;
   save_data[SAVE_DIST] = distortion;
-  save_data[SAVE_CLOCKMODE] = clock_input_ittybittymidi ? CLOCK_INPUT_MIDI : CLOCK_INPUT_CLOCK;
+  save_data[SAVE_CLOCKMODE] = piko_clock_input_ittybittymidi() ? CLOCK_INPUT_MIDI : CLOCK_INPUT_CLOCK;
   save_data[SAVE_FAT] = distortion_fat;
   for (uint8_t t = 0; t < NUM_VOICES; t++) {
     uint16_t b = SAVE_TRACKS + t * TRACK_STRIDE;
@@ -708,6 +935,9 @@ static bool unpack_load(const uint8_t *d) {
   distortion = d[SAVE_DIST] > DISTORTION_MAX ? DISTORTION_MAX : d[SAVE_DIST];
   distortion_fat = d[SAVE_FAT];
   clock_input_ittybittymidi = (d[SAVE_CLOCKMODE] == CLOCK_INPUT_MIDI);
+#if PIKO_CLEAN_AUDIO
+  reset_clock_input_state();
+#endif
   uint32_t count = piko_audio_sample_count();
   for (uint8_t t = 0; t < NUM_VOICES; t++) {
     uint16_t b = SAVE_TRACKS + t * TRACK_STRIDE;
@@ -746,9 +976,12 @@ static uint8_t *slot_page(uint8_t slot) {
 int main(void) {
   set_sys_clock_khz(CLOCK_RATE, true);
   tusb_init();
-  irq_set_priority(USBCTRL_IRQ, 0x00);
+  irq_set_priority(USBCTRL_IRQ, PIKO_CLEAN_AUDIO ? 0x80 : 0x00);
   piko_audio_bank_init();
   state_lock = spin_lock_instance(spin_lock_claim_unused(true));
+#if PIKO_CLEAN_AUDIO
+  clean_input_lock = spin_lock_instance(spin_lock_claim_unused(true));
+#endif
   stdio_init_all();
   sleep_ms(100);
 
@@ -779,9 +1012,13 @@ int main(void) {
       sleep_ms(1);
     }
   }
+#if PIKO_CLEAN_AUDIO
+  piko_sample_manager_init_midi();
+#endif
   multicore_launch_core1(piko_sample_manager_core);
 
-  // PWM audio + IRQ (UNCHANGED -> keeps sync-in calibration)
+  // Keep the legacy backend untouched as a control build.
+#if !PIKO_CLEAN_AUDIO
   gpio_set_function(AUDIO_PIN, GPIO_FUNC_PWM);
   int audio_pin_slice = pwm_gpio_to_slice_num(AUDIO_PIN);
   pwm_clear_irq(audio_pin_slice);
@@ -794,6 +1031,7 @@ int main(void) {
   pwm_config_set_wrap(&config, 250);
   pwm_init(audio_pin_slice, &config, true);
   pwm_set_gpio_level(AUDIO_PIN, PIKO_CLEAN_AUDIO ? AUDIO_SILENCE : 0);
+#endif
 
   gpio_init(LED_PIN);
   gpio_set_dir(LED_PIN, GPIO_OUT);
@@ -821,11 +1059,24 @@ int main(void) {
   WS2812 ledStrip(23, 1, pio0, 0, WS2812::FORMAT_GRB);
 #endif
 
-  piko_sample_manager_set_ready();
   init_distortion_tables();
+#if PIKO_CLEAN_AUDIO
+  piko_sync_output_init(TRIGO_PIN, clean_out_fired);
+  piko_audio_output_init(AUDIO_PIN, PIKO_BANK_SAMPLE_RATE, render_pcm_block,
+                         piko_sync_output_stop, clean_audio_started);
+  onewiremidi->last_time = time_us_32();
+  gpio_set_irq_enabled_with_callback(CLOCK_PIN, GPIO_IRQ_EDGE_FALL, true, clean_gpio_irq);
+  irq_set_priority(IO_IRQ_BANK0, 0x00);
+  irq_set_exclusive_handler(PIO1_IRQ_0, clean_midi_irq);
+  pio_set_irq0_source_enabled(pio1, pis_sm0_rx_fifo_not_empty, true);
+  irq_set_priority(PIO1_IRQ_0, 0x00);
+  irq_set_enabled(PIO1_IRQ_0, true);
+#else
   pwm_clear_irq(audio_pin_slice);
   pwm_set_irq_enabled(audio_pin_slice, true);
   irq_set_enabled(PWM_IRQ_WRAP, true);
+#endif
+  piko_sample_manager_set_ready();
 
   // ---- control-loop state ----
   uint32_t clock_ms = 0;
@@ -835,8 +1086,22 @@ int main(void) {
   uint8_t clock_pin_last = 0;
   bool first_time = true;
   uint32_t debounce_saving = 0;
+#if PIKO_CLEAN_AUDIO
+  PikoLedReadout binary_readout;
+#else
   uint32_t ledarray_binary_debounce = 0;
   uint8_t ledarray_binary = 0;
+#endif
+  auto show_binary = [&](uint8_t value, uint32_t duration_ms, uint32_t legacy_ticks) {
+#if PIKO_CLEAN_AUDIO
+    binary_readout.show(value, time_us_64(), duration_ms);
+    (void)legacy_ticks;
+#else
+    ledarray_binary = value;
+    ledarray_binary_debounce = legacy_ticks;
+    (void)duration_ms;
+#endif
+  };
   uint16_t shift_ctx_last = 0xffff;
   absolute_time_t shift_tap_started_at;
   absolute_time_t shift_tap_released_at;
@@ -861,6 +1126,11 @@ int main(void) {
   bool picker_slot_cancelled = false;
   RunningAverage ra;
   ra.Init(5);
+#if PIKO_CLEAN_AUDIO
+  uint32_t next_ui_tick_us = time_us_32();
+  uint32_t last_controls_us = next_ui_tick_us;
+  const uint64_t ui_started_us = time_us_64();
+#endif
 
   auto reset_clock_timing = [&]() {
     clock_sync_ms = 0; clock_hits = 0; clock_pin_last = 0;
@@ -954,11 +1224,30 @@ int main(void) {
 
   // =================== CONTROL LOOP ===================
   while (1) {
+#if PIKO_CLEAN_AUDIO
+    const bool audio_committed = piko_audio_output_service();
+    if (audio_committed) {
+      for (size_t i = 0; i < clean_pending_out_count; ++i)
+        if (piko_audio_output_running_epoch() == clean_pending_out[i].epoch)
+          piko_sync_output_schedule(clean_pending_out[i]);
+    }
+    clean_pending_out_count = 0;
+    const uint32_t ui_now = time_us_32();
+    if ((int32_t)(ui_now - next_ui_tick_us) < 0) {
+      sleep_us(50);  // bounded service wait; capture IRQs remain enabled
+      continue;
+    }
+    next_ui_tick_us = ui_now + 250;
+    clock_ms = (time_us_64() - ui_started_us) / 250;
+#else
     __wfi();
     clock_ms++;
     clock_sync_ms++;
+#endif
 
+#if !PIKO_CLEAN_AUDIO
     if (clock_input_ittybittymidi) Onewiremidi_receive(onewiremidi);  // SYNC IN (MIDI)
+#endif
 
     if (debounce_saving > 0) {
       debounce_saving--;
@@ -970,7 +1259,8 @@ int main(void) {
     }
     if (reset_settings_pending) reset_settings_pending = false;
 
-    // ---------- SYNC IN : analog clock on CLOCK_PIN (kept verbatim) ----------
+    // ---------- legacy calibrated analog Sync IN ----------
+#if !PIKO_CLEAN_AUDIO
     {
       const uint32_t interrupt_state = spin_lock_blocking(state_lock);
       if (!clock_input_ittybittymidi) {
@@ -1010,15 +1300,21 @@ int main(void) {
 
     // ---------- SYNC OUT ----------
     output_trigger.Update();
+#endif
 
     // ---------- LEDs : groove display (MSB-first) ----------
     if (time_reached(snapshot_trace_at) && !time_reached(snapshot_trace_until)) {
       ledarray.SetBinary(snapshot_trace_indicator);
     } else if (picker != PICKER_NONE && !time_reached(picker_indicator_until)) {
       ledarray.SetBinary(picker_indicator);
+#if PIKO_CLEAN_AUDIO
+    } else if (binary_readout.active(time_us_64())) {
+      ledarray.SetBinary(binary_readout.value());
+#else
     } else if (ledarray_binary_debounce > 0) {
       ledarray_binary_debounce--;
       ledarray.SetBinary(ledarray_binary);
+#endif
     } else {
       ledarray.Clear();
       for (uint8_t v = 0; v < NUM_VOICES; v++)
@@ -1028,7 +1324,29 @@ int main(void) {
     ledarray.Update();
 
     // ---------- buttons + knobs (~250 Hz) ----------
+#if PIKO_CLEAN_AUDIO
+    const bool poll_controls = (uint32_t)(ui_now - last_controls_us) >= 4000;
+    if (poll_controls) {
+      last_controls_us = ui_now;
+#if PIKO_USB_CONTROL
+      auto& box = piko_control::box;
+      if (box.waiting()) {
+        // Change the internal tempo at the same block boundary as the voices.
+        // External pulses remain authoritative; the physical UI stays live.
+        uint16_t tempo = clean_transport.bpm();
+        box.accepted = static_cast<int32_t>(time_us_32() - box.deadline_us) < 0 &&
+            piko_control::apply(box.request, piko_audio_sample_count(), clean_transport.external(),
+                                tempo, master_volume, voice, track, box.result);
+        if (box.accepted && box.request.bpm != piko_control::keep) {
+          clean_transport.set_bpm(tempo);
+          bpm_set = tempo;
+        }
+        box.publish(false);
+      }
+#endif
+#else
     if (clock_ms % 16 == 0) {
+#endif
       input_shift.Read();
       for (uint8_t i = 0; i < NUM_BUTTONS; i++) input_button[i].Read();
       for (uint8_t k = 0; k < NUM_KNOBS; k++) input_knob[k].Read();
@@ -1082,12 +1400,13 @@ int main(void) {
         shift_ctx_last = ctx;
       }
       bool changed = false;
+#if !PIKO_CLEAN_AUDIO
       const uint32_t interrupt_state = spin_lock_blocking(state_lock);
+#endif
 
       if (shift) {
         if (picker != PICKER_NONE) {
-          ledarray_binary = reverse_bits(session_flash[META_OCCUPIED]);
-          ledarray_binary_debounce = 32;
+          show_binary(reverse_bits(session_flash[META_OCCUPIED]), PikoLedReadout::kHeldPageMs, 32);
           if (shift_down && input_button[6].On()) {
             if (!reset_button_was_held) {
               reset_started_at = get_absolute_time();
@@ -1164,8 +1483,7 @@ int main(void) {
             picker_slot = -1;
           }
         } else if (per_track_fx_mode && input_button[0].On()) {  // FAT page
-          ledarray_binary = distortion_fat;
-          ledarray_binary_debounce = 32;
+          show_binary(distortion_fat, PikoLedReadout::kHeldPageMs, 32);
           if (input_knob[2].Changed()) { distortion_fat = (uint8_t)kmap(2, 0, 255); changed = true; }
         } else if (input_button[0].On()) {     // TONE page
           if (input_knob[0].Changed()) { master_volume = kmap(0, 0, MASTER_MAX); changed = true; }
@@ -1174,22 +1492,20 @@ int main(void) {
         } else if (input_button[1].On()) {     // CLOCK source
           if (input_knob[0].Changed()) {
             bool want_midi = input_knob[0].Value() > (input_knob[0].ValueMax() / 2);
-            if (want_midi != clock_input_ittybittymidi) {
+            if (want_midi != piko_clock_input_ittybittymidi()) {
               clock_input_ittybittymidi = want_midi;
               reset_clock_timing();
               changed = true;
             }
           }
         } else if (per_track_fx_mode && input_button[4].On()) {  // REVERB page
-          ledarray_binary = track[current_track].reverb_amount;
-          ledarray_binary_debounce = 32;
+          show_binary(track[current_track].reverb_amount, PikoLedReadout::kHeldPageMs, 32);
           if (input_knob[1].Changed()) {
             track[current_track].reverb_amount = normalize_fx_send((uint8_t)kmap(1, 0, 255));
             changed = true;
           }
         } else if (per_track_fx_mode && input_button[5].On()) {  // DELAY page
-          ledarray_binary = track[current_track].delay_amount;
-          ledarray_binary_debounce = 32;
+          show_binary(track[current_track].delay_amount, PikoLedReadout::kHeldPageMs, 32);
           if (input_knob[1].Changed()) {
             track[current_track].delay_amount = normalize_fx_send((uint8_t)kmap(1, 0, 255));
             changed = true;
@@ -1203,8 +1519,7 @@ int main(void) {
                      absolute_time_diff_us(reset_started_at, get_absolute_time()) >= HOLD_ACTION_US) {
             clear_working();
             reset_completed_for_press = true;
-            ledarray_binary = 0xff;
-            ledarray_binary_debounce = 16000;
+            show_binary(0xff, PikoLedReadout::kFeedbackMs, 16000);
           }
         } else if (input_button[6].On()) {     // RETURN draft
           if (!reset_button_was_held) {
@@ -1233,8 +1548,7 @@ int main(void) {
             picker_indicator = 0x55;
             picker_indicator_until = make_timeout_time_ms(500);
             save_completed_for_press = true;
-            ledarray_binary = 0xff;
-            ledarray_binary_debounce = 16000;
+            show_binary(0xff, PikoLedReadout::kFeedbackMs, 16000);
           }
         } else if (!input_button[4].On() && !input_button[5].On()) {
                                                 // BPM / pitch / level (original shift)
@@ -1242,8 +1556,7 @@ int main(void) {
             uint16_t b = kmap(0, BPM_MIN, BPM_MAX);
             if (b != bpm_set) {
               param_set_bpm(b);
-              ledarray_binary = (uint8_t)((bpm_set - BPM_MIN) & 0xff);  // BPM readout
-              ledarray_binary_debounce = 48000;
+              show_binary((uint8_t)((bpm_set - BPM_MIN) & 0xff), PikoLedReadout::kTempoMs, 48000);
               changed = true;
             }
           }
@@ -1277,11 +1590,15 @@ int main(void) {
       }
 
       if (changed && clock_ms > 4000) debounce_saving = 0;  // (explicit save only)
+#if !PIKO_CLEAN_AUDIO
       spin_unlock(state_lock, interrupt_state);
+#endif
       (void)first_time;
     }
 
+#if !PIKO_CLEAN_AUDIO
     update_distortion_stage();
     sleep_us(MAIN_LOOP_DELAY);
+#endif
   }
 }

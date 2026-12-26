@@ -4,16 +4,27 @@
 #include <string.h>
 
 #include "PikoAudioBank.h"
+#include "PikoAudioOutput.h"
+#if PIKO_USB_CONTROL
+#include "PikoUsbControl.h"
+#endif
 #include "hardware/flash.h"
 #include "pico/bootrom.h"
 #include "pico/multicore.h"
 #include "pico/stdlib.h"
 #include "tusb.h"
+#if PIKO_CLEAN_AUDIO
+#include "pico/util/queue.h"
+#include "PikoSequencer.h"
+#endif
 
 void do_stop_everything();
 void do_start_everything();
 bool piko_clock_input_ittybittymidi();
 bool piko_set_clock_input_ittybittymidi(bool enabled);
+#if PIKO_CLEAN_AUDIO
+piko_sequence::Stats piko_sequence_stats();
+#endif
 
 extern "C" void tud_cdc_line_coding_cb(uint8_t itf,
                                        cdc_line_coding_t const* line_coding) {
@@ -42,6 +53,45 @@ uint8_t header_staging[PIKO_BANK_HEADER_SIZE] __attribute__((aligned(4)));
 uint8_t page_buf[kFlashPageSize] __attribute__((aligned(4)));
 volatile bool command_interface_ready = false;
 
+#if PIKO_CLEAN_AUDIO
+struct MidiHit { uint8_t note; uint8_t velocity; uint32_t epoch; };
+queue_t midi_hits;
+uint32_t midi_dropped = 0;
+int16_t last_midi_note = -1;
+MidiHit pending_midi{};
+bool have_pending_midi = false;
+
+void service_midi() {
+  if (!tud_midi_mounted()) {
+    // Do not play historical drum hits on a later USB connection.
+    while (queue_try_remove(&midi_hits, &pending_midi)) {}
+    have_pending_midi = false;
+    last_midi_note = -1;
+    return;
+  }
+  for (uint8_t sent = 0; sent < 16; ++sent) {
+    if (!have_pending_midi) have_pending_midi = queue_try_remove(&midi_hits, &pending_midi);
+    if (!have_pending_midi) return;
+    if (pending_midi.epoch == 0 ||
+        pending_midi.epoch != piko_audio_output_running_epoch()) {
+      have_pending_midi = false;
+      continue;  // flash/underrun invalidates old queued hits as well as alarms
+    }
+    // Retry endpoint backpressure without waiting in an audio/timing IRQ.
+    // Drain a chord together, rather than adding one UI-loop wait per note.
+    if (last_midi_note >= 0) {
+      const uint8_t off[] = {0x08, 0x80, static_cast<uint8_t>(last_midi_note), 0};
+      if (!tud_midi_packet_write(off)) return;
+      last_midi_note = -1;
+    }
+    const uint8_t on[] = {0x09, 0x90, pending_midi.note, pending_midi.velocity};
+    if (!tud_midi_packet_write(on)) return;
+    last_midi_note = pending_midi.note;
+    have_pending_midi = false;
+  }
+}
+#endif
+
 struct ScopedPlaybackMute {
   ScopedPlaybackMute() {
     piko_audio_bank_set_mutating(true);
@@ -54,6 +104,9 @@ struct ScopedPlaybackMute {
 
 void service_usb() {
   tud_task();
+#if PIKO_CLEAN_AUDIO
+  service_midi();
+#endif
 }
 
 bool serial_connected() {
@@ -190,6 +243,76 @@ void handle_info() {
 
   write_u32(used);
   write_bytes(info, used);
+  flush_serial();
+}
+
+#if PIKO_USB_CONTROL
+void handle_control(bool edit) {
+  auto& box = piko_control::box;
+  piko_control::Request request;
+  if (edit) {
+    uint8_t data[piko_control::payload_size];
+    if (!read_exact(data, sizeof(data), 100) || !piko_control::decode(data, request) ||
+        piko_audio_output_running_epoch() == 0) {
+      write_str("ERR\n");
+      return;
+    }
+  }
+  if (box.waiting()) {
+    write_str("ERR\n");
+    return;
+  }
+  box.request = request;
+  box.deadline_us = time_us_32() + 250000;
+  box.publish(true);
+  while (box.waiting()) {
+    if (static_cast<int32_t>(time_us_32() - box.deadline_us) >= 0) {
+      write_str("TIMEOUT\n");
+      return;  // core 0 still owns the slot until it acknowledges the request
+    }
+    service_usb();
+    sleep_us(100);
+  }
+  if (!box.accepted) {
+    write_str("ERR\n");
+    return;
+  }
+  piko_control::Reply text;
+  const size_t size = piko_control::format(box.result, text);
+  if (size) write_bytes(text, size);
+  else write_str("ERR\n");
+  flush_serial();
+}
+#endif
+
+void handle_audio_stats() {
+#if PIKO_CLEAN_AUDIO
+  const auto s = piko_audio_output_stats();
+  const auto q = piko_sequence_stats();
+  char text[640];
+  const int count = snprintf(text, sizeof(text),
+      "AUDIO DMA SR_MILLIHZ %lu PWM_HZ %lu BLOCK_FRAMES %u BLOCK_US %lu "
+      "BLOCKS %lu UNDERRUNS %lu MAX_RENDER_US %lu MIN_REMAINING_US %lu "
+      "PAUSES %lu LATENCY_FRAMES %lu MAX_IRQ_US %lu MAX_SERVICE_DELAY_US %lu "
+      "INPUT_DROPPED %lu LATE_EVENTS %lu MAX_LATE_US %lu OUTPUT_DROPPED %lu MAX_OUTPUT_LATE_US %lu MIDI_DROPPED %lu\n",
+      static_cast<unsigned long>(s.sample_rate_millihz),
+      static_cast<unsigned long>(s.pwm_hz), static_cast<unsigned>(PIKO_AUDIO_BLOCK_FRAMES),
+      static_cast<unsigned long>(s.block_us), static_cast<unsigned long>(s.blocks),
+      static_cast<unsigned long>(s.underruns), static_cast<unsigned long>(s.max_render_us),
+      static_cast<unsigned long>(s.min_remaining_us), static_cast<unsigned long>(s.pauses),
+      static_cast<unsigned long>(s.latency_frames),
+      static_cast<unsigned long>(s.max_irq_us),
+      static_cast<unsigned long>(s.max_service_delay_us),
+      static_cast<unsigned long>(q.input_dropped),
+      static_cast<unsigned long>(q.late_events),
+      static_cast<unsigned long>(q.max_late_us),
+      static_cast<unsigned long>(q.output_dropped),
+      static_cast<unsigned long>(q.max_output_late_us),
+      static_cast<unsigned long>(__atomic_load_n(&midi_dropped, __ATOMIC_RELAXED)));
+  if (count > 0 && static_cast<size_t>(count) < sizeof(text)) write_bytes(text, count);
+#else
+  write_str("AUDIO LEGACY\n");
+#endif
   flush_serial();
 }
 
@@ -349,6 +472,18 @@ void handle_clock_input_mode() {
 
 }  // namespace
 
+#if PIKO_CLEAN_AUDIO
+void piko_sample_manager_init_midi() {
+  queue_init(&midi_hits, sizeof(MidiHit), 128);
+}
+
+void piko_sample_manager_midi_note(uint8_t note, uint8_t velocity) {
+  const MidiHit hit{note, velocity, piko_audio_output_running_epoch()};
+  if (hit.epoch == 0) return;
+  if (!queue_try_add(&midi_hits, &hit)) __atomic_fetch_add(&midi_dropped, 1, __ATOMIC_RELAXED);
+}
+#endif
+
 void piko_sample_manager_set_ready() {
   __asm volatile("dmb" ::: "memory");
   command_interface_ready = true;
@@ -359,7 +494,11 @@ void piko_sample_manager_core() {
   while (true) {
     service_usb();
     if (!serial_connected()) {
+#if PIKO_CLEAN_AUDIO
+      sleep_us(tud_midi_mounted() ? 50 : 1000);
+#else
       sleep_ms(1);
+#endif
       continue;
     }
     if (!command_interface_ready) {
@@ -373,11 +512,20 @@ void piko_sample_manager_core() {
     }
 
     switch (value & 0xff) {
+#if PIKO_USB_CONTROL
+      case '?':
+      case '!':
+        handle_control(value == '!');
+        break;
+#endif
       case 'X':
         send_sync();
         break;
       case 'I':
         handle_info();
+        break;
+      case 'D':
+        handle_audio_stats();
         break;
       case 'R':
         handle_read();
