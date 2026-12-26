@@ -19,7 +19,7 @@ void check(bool value, const char* message) {
 void render(int16_t* pcm, size_t count, const PikoAudioBlock& block) {
   check(!fake_lock.held, "short-guard render has IRQs enabled");
   check(block.latency_frames == 40, "latency is block plus measured render reserve");
-  const uint64_t period = piko_timing::divide_q32(24127, 532);
+  const uint64_t period = piko_timing::divide_q32(193017, 133 * 32);
   check(block.input_time_q32 == (calls == 0 ? uint64_t(0) - 8 * period : 24 * period),
         "input window moves with guard, including the first partial block");
   check(block.silent_prefix_frames == (calls == 0 ? 8u : 0u), "only pre-stream samples are skipped");

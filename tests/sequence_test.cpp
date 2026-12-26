@@ -13,7 +13,7 @@ void check(bool value, const char* message) {
   }
 }
 constexpr uint32_t kEpoch = 7;
-const uint64_t period = piko_timing::divide_q32(24127, 532);  // exact DMA rate at 133 MHz
+const uint64_t period = piko_timing::divide_q32(193017, 133 * 32);  // measured RP2040 chain
 struct ImpulseBank {
   uint32_t count() const { return 1; }
   uint32_t length(uint16_t) const { return 1; }

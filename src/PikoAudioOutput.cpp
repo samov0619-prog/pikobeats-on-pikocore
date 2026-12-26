@@ -127,16 +127,27 @@ void piko_audio_output_init(uint audio_pin, uint32_t sample_rate, PikoAudioRende
   rate_clock_hz = clock_get_hz(clk_sys);
   rate = piko_timing::dma_rate(rate_clock_hz, sample_rate);
   hard_assert(rate.numerator != 0);
-  frame_period_q32 = piko_timing::divide_q32(1000000ull * rate.denominator,
-      static_cast<uint64_t>(rate_clock_hz) * rate.numerator);
+  // Keep the hardware divider unchanged. The RP2040 ping-pong stream
+  // measured 193017 clk_sys cycles per block, one more than the timer
+  // fraction predicts (CORE_AUDIO.md). Do not extrapolate to other rates.
+  uint32_t ticks = rate.denominator;
+  uint32_t frames = rate.numerator;
+#if PICO_RP2040
+  if (rate_clock_hz == 133000000 && rate.numerator == 4 && rate.denominator == 24127 &&
+      PIKO_AUDIO_BLOCK_FRAMES == 32) {
+    ticks = 193017;
+    frames = 32;
+  }
+#endif
+  const uint64_t frames_hz = static_cast<uint64_t>(rate_clock_hz) * frames;
+  frame_period_q32 = piko_timing::divide_q32(1000000ull * ticks, frames_hz);
   const uint32_t period = (rate_clock_hz + 24000u) / 48000u;
   hard_assert(period >= 2 && period <= 65536);
   wrap = period - 1;
   midpoint = piko_pcm::to_pwm(0, wrap);
   stats.pwm_hz = rate_clock_hz / period;
-  stats.sample_rate_millihz = static_cast<uint64_t>(rate_clock_hz) * rate.numerator * 1000 / rate.denominator;
-  stats.block_us = static_cast<uint64_t>(PIKO_AUDIO_BLOCK_FRAMES) * 1000000u * rate.denominator /
-                   (static_cast<uint64_t>(rate_clock_hz) * rate.numerator);
+  stats.sample_rate_millihz = frames_hz * 1000 / ticks;
+  stats.block_us = PIKO_AUDIO_BLOCK_FRAMES * 1000000ull * ticks / frames_hz;
   stats.min_remaining_us = stats.block_us;
   stats.latency_frames = PIKO_AUDIO_LATENCY_FRAMES;
   gpio_set_function(pin, GPIO_FUNC_PWM);

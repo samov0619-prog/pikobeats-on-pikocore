@@ -109,6 +109,14 @@ int main() {
   check(stats.blocks == 11 && stats.underruns == 0 && render_calls == 11, "alternating buffers are refilled");
   check(stats.max_render_us == 25 && stats.block_us == 1451 && stats.min_remaining_us > 0, "render timing stats");
   check(stats.max_service_delay_us == 10, "foreground service latency is measured separately");
+  // Two IRQ stamps from the same clock-probe run. Compare differences so
+  // the unknown timer phase at startup cancels. Allow integer-us sampling.
+  constexpr uint64_t blocks = 262188 - 7704;
+  constexpr double measured_us = blocks * (193016.0 / 133) + (1958 - 45);
+  const double scheduled_us = (last_period_q32 * 32 * blocks) / 4294967296.0;
+  check(scheduled_us > measured_us - 2 && scheduled_us < measured_us + 2,
+        "the sample timeline follows the measured chain over 369 seconds");
+  check(stats.sample_rate_millihz == 22049871, "report the effective frame rate");
   piko_audio_output_pause(PIKO_AUDIO_PAUSE_BANK, true);
   check(piko_audio_output_stats().pauses == 1, "running DMA pause is counted");
   check_stopped();

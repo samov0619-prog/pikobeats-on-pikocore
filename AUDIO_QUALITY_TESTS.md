@@ -23,6 +23,10 @@ Outputs: `build/pikocore-audio-tests.{uf2,pikobank,json}`. The manifest contains
 hashes of both firmware files, the bank and combined UF2. The generator targets
 the project's current 16 MiB board and 512 KiB firmware reserve, not every Pico.
 Keep the matching source snapshot and BIN with measurements.
+The original endpoint and 11-signal UF2 files embed the pre-clock-fix
+firmware (`60d052a1…`). Use the `.pikobank` alone to keep a newer program,
+or regenerate the combined images with the intended build. Always compare
+the selected BIN with the manifest **before** loading a combined image.
 
 ## Exact USB controls
 
