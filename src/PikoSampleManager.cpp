@@ -15,6 +15,10 @@
 #include "tusb.h"
 #if PIKO_CLEAN_AUDIO
 #include "PikoSequencer.h"
+#if PIKO_USB_MIDI_OUT
+#include "pico/util/queue.h"
+#include "PikoMidiOutput.h"
+#endif
 #endif
 
 void do_stop_everything();
@@ -52,6 +56,23 @@ uint8_t header_staging[PIKO_BANK_HEADER_SIZE] __attribute__((aligned(4)));
 uint8_t page_buf[kFlashPageSize] __attribute__((aligned(4)));
 volatile bool command_interface_ready = false;
 
+#if PIKO_CLEAN_AUDIO && PIKO_USB_MIDI_OUT
+queue_t midi_hits;
+uint32_t midi_dropped = 0;
+piko_midi::Output midi_output;
+#endif
+
+// Keep MIDI moving even during long CDC transfers. Only core 1 owns USB.
+void service_usb() {
+  tud_task();
+#if PIKO_CLEAN_AUDIO && PIKO_USB_MIDI_OUT
+  midi_output.service(tud_midi_mounted(),
+      [](piko_midi::Hit& hit) { return queue_try_remove(&midi_hits, &hit); },
+      [](const uint8_t* packet) { return tud_midi_packet_write(packet); },
+      time_us_32, piko_audio_output_running_epoch);
+#endif
+}
+
 struct ScopedPlaybackMute {
   ScopedPlaybackMute() {
     piko_audio_bank_set_mutating(true);
@@ -69,7 +90,7 @@ bool serial_connected() {
 int read_byte_timeout(uint32_t timeout_ms) {
   const absolute_time_t deadline = make_timeout_time_ms(timeout_ms);
   while (!time_reached(deadline)) {
-    tud_task();
+    service_usb();
     if (!serial_connected()) {
       return PICO_ERROR_TIMEOUT;
     }
@@ -99,7 +120,7 @@ void write_bytes(const void* data, uint32_t len) {
   const uint8_t* bytes = static_cast<const uint8_t*>(data);
   uint32_t sent = 0;
   while (sent < len) {
-    tud_task();
+    service_usb();
     if (!serial_connected()) {
       return;
     }
@@ -124,7 +145,7 @@ void write_bytes(const void* data, uint32_t len) {
     }
     sent += written;
     tud_cdc_n_write_flush(kCdcInterface);
-    tud_task();
+    service_usb();
     if (len <= kCdcSmallWriteThreshold) {
       sleep_us(100);
     }
@@ -142,7 +163,7 @@ void write_str(const char* text) {
 void flush_serial() {
   tud_cdc_n_write_flush(kCdcInterface);
   for (uint8_t i = 0; i < 4; ++i) {
-    tud_task();
+    service_usb();
     sleep_us(50);
   }
 }
@@ -223,7 +244,7 @@ void handle_control(bool edit) {
       write_str("TIMEOUT\n");
       return;  // core 0 still owns the slot until it acknowledges the request
     }
-    tud_task();
+    service_usb();
     sleep_us(100);
   }
   if (!box.accepted) {
@@ -247,7 +268,11 @@ void handle_audio_stats() {
       "AUDIO DMA SR_MILLIHZ %lu PWM_HZ %lu BLOCK_FRAMES %u BLOCK_US %lu "
       "BLOCKS %lu UNDERRUNS %lu MAX_RENDER_US %lu MIN_REMAINING_US %lu "
       "PAUSES %lu LATENCY_FRAMES %lu MAX_IRQ_US %lu MAX_SERVICE_DELAY_US %lu "
-      "INPUT_DROPPED %lu LATE_EVENTS %lu MAX_LATE_US %lu OUTPUT_DROPPED %lu MAX_OUTPUT_LATE_US %lu\n",
+      "INPUT_DROPPED %lu LATE_EVENTS %lu MAX_LATE_US %lu OUTPUT_DROPPED %lu MAX_OUTPUT_LATE_US %lu"
+#if PIKO_USB_MIDI_OUT
+      " MIDI_DROPPED %lu MIDI_EXPIRED %lu"
+#endif
+      "\n",
       static_cast<unsigned long>(s.sample_rate_millihz),
       static_cast<unsigned long>(s.pwm_hz), static_cast<unsigned>(PIKO_AUDIO_BLOCK_FRAMES),
       static_cast<unsigned long>(s.block_us), static_cast<unsigned long>(s.blocks),
@@ -260,7 +285,12 @@ void handle_audio_stats() {
       static_cast<unsigned long>(q.late_events),
       static_cast<unsigned long>(q.max_late_us),
       static_cast<unsigned long>(q.output_dropped),
-      static_cast<unsigned long>(q.max_output_late_us));
+      static_cast<unsigned long>(q.max_output_late_us)
+#if PIKO_USB_MIDI_OUT
+      , static_cast<unsigned long>(__atomic_load_n(&midi_dropped, __ATOMIC_RELAXED))
+      , static_cast<unsigned long>(midi_output.expired)
+#endif
+  );
   if (count > 0 && static_cast<size_t>(count) < sizeof(text)) write_bytes(text, count);
 #else
   write_str("AUDIO LEGACY\n");
@@ -424,6 +454,18 @@ void handle_clock_input_mode() {
 
 }  // namespace
 
+#if PIKO_CLEAN_AUDIO && PIKO_USB_MIDI_OUT
+void piko_sample_manager_init_midi() {
+  queue_init(&midi_hits, sizeof(piko_midi::Hit), 128);
+}
+
+void piko_sample_manager_midi_note(uint8_t note, uint8_t velocity, uint32_t epoch, uint32_t due_us) {
+  const piko_midi::Hit hit{note, velocity, epoch, due_us};
+  if (hit.epoch == 0) return;
+  if (!queue_try_add(&midi_hits, &hit)) __atomic_fetch_add(&midi_dropped, 1, __ATOMIC_RELAXED);
+}
+#endif
+
 void piko_sample_manager_set_ready() {
   __asm volatile("dmb" ::: "memory");
   command_interface_ready = true;
@@ -432,9 +474,16 @@ void piko_sample_manager_set_ready() {
 void piko_sample_manager_core() {
   multicore_lockout_victim_init();
   while (true) {
-    tud_task();
+    service_usb();
     if (!serial_connected()) {
+#if PIKO_CLEAN_AUDIO && PIKO_USB_MIDI_OUT
+      // Short sleeps use the default alarm pool on the audio core. Keep
+      // frequent MIDI polling local to core 1, with interrupts enabled.
+      if (tud_midi_mounted()) busy_wait_us_32(50);
+      else sleep_ms(1);
+#else
       sleep_ms(1);
+#endif
       continue;
     }
     if (!command_interface_ready) {

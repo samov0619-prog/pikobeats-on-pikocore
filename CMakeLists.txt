@@ -11,6 +11,11 @@ if(PIKO_HOST_TESTS)
 endif()
 
 option(PIKO_CLEAN_AUDIO "Use experimental clean PCM16 bank/renderer and PWM DMA output" OFF)
+option(PIKO_USB_MIDI_OUT "Send sequencer hits as USB-MIDI notes in clean builds" OFF)
+option(PIKO_FIR_2X "Interpolate the final clean PCM mix at the PWM carrier rate" OFF)
+if(PIKO_FIR_2X AND NOT PIKO_CLEAN_AUDIO)
+	message(FATAL_ERROR "PIKO_FIR_2X requires PIKO_CLEAN_AUDIO")
+endif()
 option(PIKO_USB_CONTROL "Enable RAM-only CDC parameter control for clean audio tests" OFF)
 if(PIKO_USB_CONTROL AND NOT PIKO_CLEAN_AUDIO)
 	message(FATAL_ERROR "PIKO_USB_CONTROL requires PIKO_CLEAN_AUDIO")
@@ -84,6 +89,8 @@ include(target_compile_definitions.cmake)
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
 	PIKO_CLEAN_AUDIO=$<BOOL:${PIKO_CLEAN_AUDIO}>
+	PIKO_USB_MIDI_OUT=$<BOOL:${PIKO_USB_MIDI_OUT}>
+	PIKO_FIR_2X=$<BOOL:${PIKO_FIR_2X}>
 	PIKO_USB_CONTROL=$<BOOL:${PIKO_USB_CONTROL}>
 	PIKO_AUDIO_RENDER_GUARD_FRAMES=${PIKO_AUDIO_RENDER_GUARD_FRAMES}
 	PIKO_FIRMWARE_RESERVE=524288u

@@ -65,8 +65,10 @@ inline int16_t render_voice(Voice& voice, const Bank& bank) {
 // Return a wide, unclipped PCM sum for optional later processing. Clip only at
 // the output boundary, not after each voice. Eight full-scale voices and all
 // legal gain settings fit int32 throughout this function.
+// Keep register allocation in the voice loop independent of the sequencer's
+// event payload (including optional MIDI). One call per mixed frame.
 template <size_t N, typename Bank>
-inline int32_t render_mix(Voice (&voices)[N], const Bank& bank, uint16_t master) {
+[[gnu::noinline]] int32_t render_mix(Voice (&voices)[N], const Bank& bank, uint16_t master) {
   static_assert(N <= kMaxVoices, "Mixer range proof covers up to eight voices");
   int32_t weighted_sum = 0;
   for (auto& voice : voices) {

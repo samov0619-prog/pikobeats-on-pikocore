@@ -12,13 +12,13 @@
 //
 // TIMING BACKENDS:
 //   - legacy: 248 MHz / PWM wrap=250 / clkdiv=1 -> PWM IRQ ~988 kHz
-//   - experimental clean: 133 MHz, PCM16 DMA timer + independent PWM ~48 kHz
+//   - experimental clean: 133 MHz, PWM-paced DMA, two carrier periods per PCM frame
 //   - SYNC IN: legacy empirical formula; clean microsecond clock intervals
 //   - SYNC OUT: legacy TriggerOut; clean 10 ms deadline on TRIGO_PIN(21)
 //   - PikoAudioBank/PikoSampleManager as the drum kit (USB-loadable, up to 128 samples)
 //
 // ADDED pikocore extras (only on SHIFT pages, so the core UX is untouched):
-//   - master volume, flash save; legacy only: LPF, distortion and USB-MIDI OUT
+//   - master volume, flash save, USB-MIDI OUT; legacy only: LPF and distortion
 //
 // CONTROLS
 //   Hold a track button (0..7) -> that track is selected; with it held:
@@ -157,7 +157,9 @@ int8_t preview_slot = -1;
 
 #if !PIKO_CLEAN_AUDIO
 MidiOut *midiout;
-uint8_t midi_notes_set[8] = {36, 38, 40, 41, 43, 45, 47, 48};
+#endif
+#if !PIKO_CLEAN_AUDIO || PIKO_USB_MIDI_OUT
+constexpr uint8_t midi_notes_set[NUM_VOICES] = {36, 38, 40, 41, 43, 45, 47, 48};
 #endif
 
 // ------------------------------------------------------------------ I/O
@@ -327,14 +329,19 @@ static void clean_out_fired(const PikoSyncEvent& out) {
     beat_led = 1 - beat_led;
     gpio_put(LED_PIN, beat_led);
   }
+#if PIKO_USB_MIDI_OUT
+  for (uint8_t v = 0; v < NUM_VOICES; ++v)
+    if (out.mask & (1u << v))
+      piko_sample_manager_midi_note(midi_notes_set[v], out.velocities[v], out.epoch, out.due_us);
+#endif
 }
 
-static void stage_clean_out(uint8_t phase, uint32_t due, uint32_t epoch) {
+static void stage_clean_out(const PikoSyncEvent& out) {
   if (clean_pending_out_count == 64) {
     __atomic_fetch_add(&clean_output_dropped, 1, __ATOMIC_RELAXED);
     return;
   }
-  clean_pending_out[clean_pending_out_count++] = {epoch, due, phase};
+  clean_pending_out[clean_pending_out_count++] = out;
 }
 
 #endif
@@ -543,12 +550,18 @@ static void render_pcm_block(int16_t* frames, size_t count, const PikoAudioBlock
     if (!bank_ready) return;
     const uint32_t output_us =
         (block.input_time_q32 + block.us_per_frame_q32 * (i + block.latency_frames)) >> 32;
+    PikoSyncEvent out{block.epoch, output_us, phase};
     for (uint8_t v = 0; v < NUM_VOICES; ++v) {
       if (!track_triggers_at(v, phase)) continue;
       voice[v].sampleindex = 0;
       voice[v].isPlaying = true;
+#if PIKO_USB_MIDI_OUT
+      // Capture gain at render time; the panel may change before the alarm.
+      out.mask |= 1u << v;
+      out.velocities[v] = voice[v].level >> 3;
+#endif
     }
-    stage_clean_out(phase, output_us, block.epoch);
+    stage_clean_out(out);
   };
   auto source = [&](uint32_t us, piko_sequence::Event& event) {
     const uint32_t ints = spin_lock_blocking(clean_input_lock);
@@ -998,6 +1011,9 @@ int main(void) {
       sleep_ms(1);
     }
   }
+#if PIKO_CLEAN_AUDIO && PIKO_USB_MIDI_OUT
+  piko_sample_manager_init_midi();
+#endif
   multicore_launch_core1(piko_sample_manager_core);
 
   // Keep the legacy backend untouched as a control build.

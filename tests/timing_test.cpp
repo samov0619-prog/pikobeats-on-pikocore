@@ -1,6 +1,5 @@
 #include "PikoTiming.h"
 
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
@@ -56,17 +55,9 @@ int main() {
     phase = piko_timing::next_phase(phase, true, true, false);
     check(phase == (pulse * 4) % 64, "external clock never duplicates a step under jitter");
   }
-  for (uint32_t hz : {133000000u, 248000000u}) {
-    const auto rate = piko_timing::dma_rate(hz, 22050);
-    const double actual = double(hz) * rate.numerator / rate.denominator;
-    check(std::abs(actual - 22050) / 22050 < 0.000004, "DMA rate error below four ppm");
-  }
-  const auto reference = piko_timing::dma_rate(133000000, 22050);
-  check(reference.numerator == 4 && reference.denominator == 24127, "133 MHz DMA fraction");
-  check(piko_timing::dma_rate(0, 22050).numerator == 0, "invalid CPU frequency");
   check(piko_timing::refill_safe(false, true, false), "free buffer with active partner");
   check(!piko_timing::refill_safe(true, true, false), "never refill active buffer");
   check(!piko_timing::refill_safe(false, false, false), "stalled chain needs restart");
   check(!piko_timing::refill_safe(false, true, true), "two completions are an underrun");
-  std::puts("PASS: elapsed tempo, Sync intervals, DMA rate and refill ownership");
+  std::puts("PASS: elapsed tempo, Sync intervals and refill ownership");
 }

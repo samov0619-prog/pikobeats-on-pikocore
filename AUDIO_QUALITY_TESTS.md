@@ -14,7 +14,7 @@ Run from the repository root:
 
 ```fish
 node --test tests/audio_quality_bank_test.mjs
-devenv shell -- bash -lc 'cmake -S . -B build -G Ninja -DPIKO_CLEAN_AUDIO=ON -DPIKO_USB_CONTROL=OFF && cmake --build build'
+devenv shell -- bash -lc 'cmake -S . -B build -G Ninja -DPIKO_CLEAN_AUDIO=ON -DPIKO_USB_MIDI_OUT=OFF -DPIKO_USB_CONTROL=OFF -DPIKO_FIR_2X=OFF -DPIKO_AUDIO_RENDER_GUARD_FRAMES=32 && cmake --build build'
 node tools/audio_quality_bank.mjs
 devenv shell -- picotool info -a build/pikocore-audio-tests.uf2
 ```
@@ -35,11 +35,11 @@ Save the paired program-only artifacts before restoring the ordinary build;
 archive earlier versions before reusing the same filenames.
 
 ```fish
-devenv shell -- bash -lc 'cmake -S . -B build -G Ninja -DPIKO_CLEAN_AUDIO=ON -DPIKO_USB_CONTROL=ON -DPIKO_AUDIO_RENDER_GUARD_FRAMES=32 && cmake --build build'
+devenv shell -- bash -lc 'cmake -S . -B build -G Ninja -DPIKO_CLEAN_AUDIO=ON -DPIKO_USB_MIDI_OUT=OFF -DPIKO_USB_CONTROL=ON -DPIKO_FIR_2X=OFF -DPIKO_AUDIO_RENDER_GUARD_FRAMES=32 && cmake --build build'
 and cp build/pikocore.bin build/pikocore-control.bin
 and cp build/pikocore.uf2 build/pikocore-control.uf2
 and cp build/pikocore.elf build/pikocore-control.elf
-and devenv shell -- bash -lc 'cmake -S . -B build -G Ninja -DPIKO_USB_CONTROL=OFF && cmake --build build'
+and devenv shell -- bash -lc 'cmake -S . -B build -G Ninja -DPIKO_USB_CONTROL=OFF -DPIKO_USB_MIDI_OUT=OFF -DPIKO_FIR_2X=OFF && cmake --build build'
 ```
 
 For an authorized deployment use `AGENTS.md` with `build/pikocore-control.uf2`
@@ -87,6 +87,23 @@ Compare `D` before and after the same load, including the idle client and
 repeated `show`. Check underruns, lost events and minimum headroom; use the
 same time from reboot when comparing cumulative maxima. This path does not
 test pickup, physical buttons or endpoint reachability.
+
+## B → D → B: output interpolation
+
+Use the control build above with `PIKO_FIR_2X=OFF` for B and `ON` for D.
+Keep `PIKO_USB_MIDI_OUT` identical for all three runs. The December captures
+used CDC alone (the default, `OFF`); use `ON` for controller tests. Keep new pairs under
+distinct stems; the measured `pikocore-control-pwm2` and `pikocore-control-fir2`
+predate MIDI reintegration. Confirm `SR_MILLIHZ 22049071`,
+`PWM_HZ 44098` and `LATENCY_FRAMES` 64/74/64 at guard 32. The input bank and
+the renderer still operate at the original rate. Keep monitor volume down
+for the high tones. On `03-response` use track 1 alone, pattern 2, phase 0,
+pitch 4096, level 1000, master 1024, 120 BPM. Capture slots 1 (silence), 0
+(100 Hz) and 2 (5 kHz). Compare relative levels of the image at 17.05 kHz,
+the second harmonic and the remaining energy in 20 Hz–20 kHz. Record the
+fundamental separately: the two output holds have different frequency responses.
+Then compare eight voices on sample 0, pattern 53, level 31, 305 BPM. Save
+stats before restoring controls. A separate 9 kHz test requires `04-high-sweep`.
 
 ## Endpoint banks for hands-on tests
 

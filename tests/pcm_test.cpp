@@ -163,7 +163,7 @@ void output() {
   check(piko_pcm::clip(262136) == 32767, "positive clipping, not wraparound");
   check(piko_pcm::clip(-262144) == -32768, "negative clipping, not wraparound");
   check(piko_pcm::clip(1) == 1, "clip preserves low-level signal");
-  for (uint16_t wrap : std::array<uint16_t, 4>{250, 2770, 5166, 65535}) {
+  for (uint16_t wrap : std::array<uint16_t, 5>{250, 2770, 3015, 5166, 65535}) {
     uint16_t previous = 0;
     for (int value = -32768; value <= 32767; ++value) {
       const auto pwm = piko_pcm::to_pwm(value, wrap);

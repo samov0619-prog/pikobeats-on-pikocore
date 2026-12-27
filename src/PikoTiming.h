@@ -45,13 +45,6 @@ inline int16_t next_phase(uint8_t phase, bool external, bool pulse, bool reset) 
   return (phase + 1) & 63;
 }
 
-// Choose the closest 16-bit DMA timer fraction. Initialization only, never
-// called from the render IRQ. Compare errors as rational numbers, not floats.
-struct DmaRate {
-  uint16_t numerator = 0;
-  uint16_t denominator = 1;
-};
-
 // Initialization only. Long division avoids overflowing numerator << 32.
 inline uint64_t divide_q32(uint64_t numerator, uint64_t denominator) {
   if (denominator == 0) return 0;
@@ -65,25 +58,6 @@ inline uint64_t divide_q32(uint64_t numerator, uint64_t denominator) {
     }
   }
   return value;
-}
-
-inline DmaRate dma_rate(uint32_t clock_hz, uint32_t sample_rate) {
-  DmaRate best;
-  if (clock_hz == 0 || sample_rate == 0 || sample_rate >= clock_hz) return best;
-  uint64_t best_error = sample_rate;
-  for (uint32_t denominator = 1; denominator <= 65535; ++denominator) {
-    const uint64_t target = static_cast<uint64_t>(sample_rate) * denominator;
-    const uint32_t numerator = (target + clock_hz / 2) / clock_hz;
-    if (numerator == 0 || numerator > 65535) continue;
-    const uint64_t actual = static_cast<uint64_t>(clock_hz) * numerator;
-    const uint64_t error = actual > target ? actual - target : target - actual;
-    if (error * best.denominator < best_error * denominator) {
-      best.numerator = numerator;
-      best.denominator = denominator;
-      best_error = error;
-    }
-  }
-  return best;
 }
 
 // Two pending completions or an already-running "free" channel mean the CPU

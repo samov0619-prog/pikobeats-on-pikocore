@@ -13,7 +13,7 @@ void check(bool value, const char* message) {
   }
 }
 constexpr uint32_t kEpoch = 7;
-const uint64_t period = piko_timing::divide_q32(193017, 133 * 32);  // measured RP2040 chain
+const uint64_t period = piko_timing::divide_q32(6032, 133);  // two carrier periods per sample
 struct ImpulseBank {
   uint32_t count() const { return 1; }
   uint32_t length(uint16_t) const { return 1; }

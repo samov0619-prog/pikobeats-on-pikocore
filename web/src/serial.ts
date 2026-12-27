@@ -42,8 +42,8 @@ const WRITE_READY_TIMEOUT_MS = 5000;
 const WRITE_DONE_TIMEOUT_MS = 60000;
 const ERASE_TIMEOUT_MS = 10000;
 const PIKOCORE_USB_FILTERS = [
-  { usbVendorId: 0x2e8a, usbProductId: 0x4001 }, // Core: CDC
-  { usbVendorId: 0x2e8a, usbProductId: 0x4009 }, // Older builds: CDC + MIDI
+  { usbVendorId: 0x2e8a, usbProductId: 0x4001 }, // CDC only
+  { usbVendorId: 0x2e8a, usbProductId: 0x4009 }, // CDC + MIDI
 ];
 const BOOTSEL_MAGIC_BAUD_RATE = 1200;
 const BOOTSEL_SIGNAL_DELAY_MS = 50;

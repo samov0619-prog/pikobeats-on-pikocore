@@ -80,8 +80,8 @@ extern "C" {
 #define CFG_TUD_CDC             1
 #define CFG_TUD_MSC             0
 #define CFG_TUD_HID             0 
-// Core is a CDC-only device. One-wire clock input is on GPIO, not USB.
-#if PIKO_CLEAN_AUDIO
+// Legacy always exposes MIDI; clean audio comparisons can use CDC alone.
+#if PIKO_CLEAN_AUDIO && !PIKO_USB_MIDI_OUT
 #define CFG_TUD_MIDI            0
 #else
 #define CFG_TUD_MIDI            1
@@ -96,7 +96,13 @@ extern "C" {
 
 #if CFG_TUD_MIDI
 #define CFG_TUD_MIDI_RX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 512 : 64)
+#if PIKO_CLEAN_AUDIO
+// Only one USB-MIDI event may wait behind the in-flight transfer.
+// The application can expire unsent drum hits, TinyUSB's FIFO cannot.
+#define CFG_TUD_MIDI_TX_BUFSIZE   4
+#else
 #define CFG_TUD_MIDI_TX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 512 : 64)
+#endif
 #endif
 
 #ifdef __cplusplus

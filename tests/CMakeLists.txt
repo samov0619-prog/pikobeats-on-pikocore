@@ -23,6 +23,13 @@ target_compile_definitions(piko_output_test PRIVATE PIKO_CLEAN_AUDIO=1 PICO_RP20
 target_compile_options(piko_output_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME output COMMAND piko_output_test)
 
+add_executable(piko_fir_test fir_test.cpp ../src/PikoAudioOutput.cpp)
+target_include_directories(piko_fir_test PRIVATE fake_sdk ../src)
+target_compile_definitions(piko_fir_test PRIVATE PIKO_CLEAN_AUDIO=1 PICO_RP2040=1 PIKO_FIR_2X=1)
+target_compile_options(piko_fir_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_link_libraries(piko_fir_test PRIVATE Threads::Threads)
+add_test(NAME fir_output COMMAND piko_fir_test)
+
 add_executable(piko_output_guard_test output_guard_test.cpp ../src/PikoAudioOutput.cpp)
 target_include_directories(piko_output_guard_test PRIVATE fake_sdk ../src)
 target_compile_definitions(piko_output_guard_test PRIVATE PIKO_CLEAN_AUDIO=1 PICO_RP2040=1 PIKO_AUDIO_RENDER_GUARD_FRAMES=8)
@@ -30,12 +37,25 @@ target_compile_options(piko_output_guard_test PRIVATE -Wall -Wextra -Werror -UND
 target_link_libraries(piko_output_guard_test PRIVATE Threads::Threads)
 add_test(NAME output_guard COMMAND piko_output_guard_test)
 
+add_executable(piko_fir_guard_test output_guard_test.cpp ../src/PikoAudioOutput.cpp)
+target_include_directories(piko_fir_guard_test PRIVATE fake_sdk ../src)
+target_compile_definitions(piko_fir_guard_test PRIVATE PIKO_CLEAN_AUDIO=1 PICO_RP2040=1
+	PIKO_FIR_2X=1 PIKO_AUDIO_RENDER_GUARD_FRAMES=22)
+target_compile_options(piko_fir_guard_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_link_libraries(piko_fir_guard_test PRIVATE Threads::Threads)
+add_test(NAME fir_guard COMMAND piko_fir_guard_test)
+
 add_executable(piko_sync_output_test sync_output_test.cpp ../src/PikoSyncOutput.cpp)
 target_include_directories(piko_sync_output_test PRIVATE fake_sdk ../src)
-target_compile_definitions(piko_sync_output_test PRIVATE PIKO_CLEAN_AUDIO=1)
+target_compile_definitions(piko_sync_output_test PRIVATE PIKO_CLEAN_AUDIO=1 PIKO_USB_MIDI_OUT=1)
 target_compile_options(piko_sync_output_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 target_link_libraries(piko_sync_output_test PRIVATE Threads::Threads)
 add_test(NAME sync_output COMMAND piko_sync_output_test)
+
+add_executable(piko_midi_test midi_test.cpp)
+target_include_directories(piko_midi_test PRIVATE ../src)
+target_compile_options(piko_midi_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME midi_output COMMAND piko_midi_test)
 
 add_executable(piko_led_test led_test.cpp)
 target_include_directories(piko_led_test PRIVATE fake_sdk .. ../src)

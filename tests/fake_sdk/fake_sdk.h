@@ -42,7 +42,8 @@ struct FakeDma {
   FakeIrq ints0;
 };
 struct FakePwm {
-  struct Slice { uint32_t cc = 0; uint16_t wrap = 0; bool enabled = false; } slice[8];
+  struct Slice { uint32_t cc = 0; uint16_t wrap = 0; bool enabled = false; uint16_t ctr = 0; } slice[8];
+  uint32_t en = 0;
 };
 inline FakeDma fake_dma;
 inline FakePwm fake_pwm;
@@ -51,7 +52,6 @@ inline auto* pwm_hw = &fake_pwm;
 inline uint32_t fake_us = 0;
 inline void (*fake_irq)() = nullptr;
 inline uint fake_channels_claimed = 0;
-inline uint16_t fake_numerator = 0, fake_denominator = 0;
 
 struct spin_lock_t { bool held = false; std::mutex mutex; };
 inline spin_lock_t fake_lock;
@@ -87,25 +87,27 @@ inline uint pwm_gpio_to_channel(uint pin) { return pin % 2; }
 struct pwm_config { uint16_t wrap = 0; };
 inline pwm_config pwm_get_default_config() { return {}; }
 inline void pwm_config_set_wrap(pwm_config* config, uint16_t wrap) { config->wrap = wrap; }
-inline void pwm_init(uint slice, const pwm_config* config, bool enabled) {
-  fake_pwm.slice[slice].wrap = config->wrap;
-  fake_pwm.slice[slice].enabled = enabled;
-}
 inline void pwm_set_gpio_level(uint pin, uint16_t value) {
   auto& slice = fake_pwm.slice[pwm_gpio_to_slice_num(pin)];
   const uint shift = pwm_gpio_to_channel(pin) * 16;
   slice.cc = (slice.cc & ~(0xffffu << shift)) | (uint32_t(value) << shift);
 }
-inline void pwm_set_enabled(uint slice, bool enabled) { fake_pwm.slice[slice].enabled = enabled; }
-inline int dma_claim_unused_timer(bool) { return 0; }
-inline void dma_timer_set_fraction(uint, uint16_t n, uint16_t d) {
-  fake_numerator = n; fake_denominator = d;
+inline void pwm_set_enabled(uint slice, bool enabled) {
+  fake_pwm.slice[slice].enabled = enabled;
+  if (enabled) fake_pwm.en |= 1u << slice;
+  else fake_pwm.en &= ~(1u << slice);
 }
+inline void pwm_init(uint slice, const pwm_config* config, bool enabled) {
+  fake_pwm.slice[slice].wrap = config->wrap;
+  fake_pwm.slice[slice].ctr = 0;
+  pwm_set_enabled(slice, enabled);
+}
+inline uint pwm_get_dreq(uint slice) { return 24 + slice; }
+inline void pwm_set_counter(uint slice, uint16_t value) { fake_pwm.slice[slice].ctr = value; }
 inline int dma_claim_unused_channel(bool) {
   assert(fake_channels_claimed < 2);
   return fake_channels_claimed++;
 }
-inline uint dma_get_timer_dreq(uint) { return 59; }
 struct dma_channel_config {
   uint data_size = 0, partner = 0, ring_bits = 0, dreq = 0;
   bool read_increment = false, write_increment = true;
@@ -158,6 +160,10 @@ inline void irq_set_exclusive_handler(uint, void (*handler)()) { fake_irq = hand
 inline void irq_set_priority(uint, uint) {}
 inline void irq_set_enabled(uint, bool) {}
 inline void fake_ctrl_write(uint32_t* address, uint32_t mask, bool set) {
+  if (address == &fake_pwm.en) {
+    for (uint i = 0; i < 8; ++i) if (mask & (1u << i)) pwm_set_enabled(i, set);
+    return;
+  }
   for (uint i = 0; i < 2; ++i) {
     auto& ch = fake_dma.ch[i];
     if (address != &ch.ctrl_trig && address != &ch.al1_ctrl) continue;

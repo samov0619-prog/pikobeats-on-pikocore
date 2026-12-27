@@ -12,11 +12,24 @@
 #include "pico/stdlib.h"
 
 namespace {
-constexpr size_t kBufferBytes = PIKO_AUDIO_BLOCK_FRAMES * sizeof(uint32_t);
-static_assert(kBufferBytes == 128, "Update the DMA ring size when changing block size");
-alignas(kBufferBytes) uint32_t buffers[2][PIKO_AUDIO_BLOCK_FRAMES];
+#if PIKO_FIR_2X
+constexpr uint kWritesPerFrame = 2;
+piko_pcm::Fir2x fir;
+uint32_t fir_epoch = 0;
+#else
+constexpr uint kWritesPerFrame = 1;
+#endif
+constexpr size_t kBlockWords = PIKO_AUDIO_BLOCK_FRAMES * kWritesPerFrame;
+constexpr size_t kBufferBytes = kBlockWords * sizeof(uint32_t);
+constexpr uint kRingBits = kWritesPerFrame == 2 ? 8 : 7;
+static_assert(kBufferBytes == (1u << kRingBits), "DMA ring must match the PWM block");
+alignas(kBufferBytes) uint32_t buffers[2][kBlockWords];
 int channels[2];
-int timer;
+// GPIO20 uses slice 2, the LEDs use 6,7,0,1. Slices 3 and 4 drive no
+// pins: give each chained DMA channel its own synchronous wrap DREQ.
+constexpr uint kPacer[2] = {3, 4};
+constexpr uint32_t kPacerMask = (1u << kPacer[0]) | (1u << kPacer[1]);
+constexpr uint32_t kWriteLeadTicks = 128;
 uint32_t channel_mask;
 uint slice, pin, shift;
 uint16_t wrap, midpoint;
@@ -29,8 +42,6 @@ uint32_t pause_mask = 0, stream_epoch = 0, running_epoch = 0;
 bool initialized = false, rendering = false;
 int pending_buffer = -1;
 uint32_t pending_since_us = 0;
-uint32_t rate_clock_hz;
-piko_timing::DmaRate rate;
 PikoAudioBlock next_block{};
 uint64_t frame_period_q32;
 
@@ -39,6 +50,7 @@ void silence() { pwm_set_gpio_level(pin, midpoint); }
 void stop_locked() {
   __atomic_store_n(&running_epoch, 0, __ATOMIC_RELEASE);
   pending_buffer = -1;
+  hw_clear_bits(&pwm_hw->en, kPacerMask);
   dma_set_irq0_channel_mask_enabled(channel_mask, false);
   for (int channel : channels)
     hw_clear_bits(&dma_hw->ch[channel].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
@@ -94,25 +106,31 @@ void start_locked() {
     channel_config_set_transfer_data_size(&config, DMA_SIZE_32);
     channel_config_set_read_increment(&config, true);
     channel_config_set_write_increment(&config, false);
-    channel_config_set_dreq(&config, dma_get_timer_dreq(timer));
+    channel_config_set_dreq(&config, pwm_get_dreq(kPacer[index]));
     channel_config_set_chain_to(&config, channels[index ^ 1u]);
-    channel_config_set_ring(&config, false, 7);
+    channel_config_set_ring(&config, false, kRingBits);
     dma_channel_configure(channels[index], &config, &pwm_hw->slice[slice].cc,
-                          buffers[index], PIKO_AUDIO_BLOCK_FRAMES, false);
+                          buffers[index], kBlockWords, false);
   }
   dma_hw->ints0 = channel_mask;
   hw_clear_bits(&dma_hw->ch[channels[1]].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
   pending_buffer = 1;
-  pending_since_us = time_us_32();
   if (++stream_epoch == 0) ++stream_epoch;
+  dma_set_irq0_channel_mask_enabled(channel_mask, true);
+  if (on_started) on_started();
+  dma_channel_start(channels[0]);
+  // CC is double-buffered. Request each write 128 clk_sys ticks before
+  // the carrier latches it. Rephase on every start, retaining the LED mask.
+  for (uint pacer : kPacer) pwm_set_counter(pacer, 2u * (wrap + 1u) / kWritesPerFrame - kWriteLeadTicks);
+  pwm_set_enabled(slice, false);
+  pwm_set_counter(slice, wrap + 1u - 2 * kWriteLeadTicks);
+  pending_since_us = time_us_32();
+  hw_set_bits(&pwm_hw->en, kPacerMask | (1u << slice));
   next_block = {stream_epoch, (static_cast<uint64_t>(pending_since_us) << 32) -
                     frame_period_q32 * PIKO_AUDIO_RENDER_GUARD_FRAMES,
                 frame_period_q32,
                 PIKO_AUDIO_LATENCY_FRAMES, PIKO_AUDIO_RENDER_GUARD_FRAMES};
-  dma_set_irq0_channel_mask_enabled(channel_mask, true);
-  if (on_started) on_started();
   __atomic_store_n(&running_epoch, stream_epoch, __ATOMIC_RELEASE);
-  dma_channel_start(channels[0]);
 }
 }  // namespace
 
@@ -124,30 +142,18 @@ void piko_audio_output_init(uint audio_pin, uint32_t sample_rate, PikoAudioRende
   renderer = render;
   on_stopped = stopped;
   on_started = started;
-  rate_clock_hz = clock_get_hz(clk_sys);
-  rate = piko_timing::dma_rate(rate_clock_hz, sample_rate);
-  hard_assert(rate.numerator != 0);
-  // Keep the hardware divider unchanged. The RP2040 ping-pong stream
-  // measured 193017 clk_sys cycles per block, one more than the timer
-  // fraction predicts (CORE_AUDIO.md). Do not extrapolate to other rates.
-  uint32_t ticks = rate.denominator;
-  uint32_t frames = rate.numerator;
-#if PICO_RP2040
-  if (rate_clock_hz == 133000000 && rate.numerator == 4 && rate.denominator == 24127 &&
-      PIKO_AUDIO_BLOCK_FRAMES == 32) {
-    ticks = 193017;
-    frames = 32;
-  }
-#endif
-  const uint64_t frames_hz = static_cast<uint64_t>(rate_clock_hz) * frames;
-  frame_period_q32 = piko_timing::divide_q32(1000000ull * ticks, frames_hz);
-  const uint32_t period = (rate_clock_hz + 24000u) / 48000u;
-  hard_assert(period >= 2 && period <= 65536);
+  const uint32_t rate_clock_hz = clock_get_hz(clk_sys);
+  hard_assert(sample_rate != 0 && sample_rate < rate_clock_hz / 2);
+  hard_assert(!(kPacerMask & ((1u << slice) | pwm_hw->en)));
+  const uint32_t period = (rate_clock_hz + sample_rate) / (2 * sample_rate);
+  hard_assert(period > 2 * kWriteLeadTicks && period <= 32768);
+  const uint32_t ticks = 2 * period;
+  frame_period_q32 = piko_timing::divide_q32(1000000ull * ticks, rate_clock_hz);
   wrap = period - 1;
   midpoint = piko_pcm::to_pwm(0, wrap);
   stats.pwm_hz = rate_clock_hz / period;
-  stats.sample_rate_millihz = frames_hz * 1000 / ticks;
-  stats.block_us = PIKO_AUDIO_BLOCK_FRAMES * 1000000ull * ticks / frames_hz;
+  stats.sample_rate_millihz = 1000ull * rate_clock_hz / ticks;
+  stats.block_us = PIKO_AUDIO_BLOCK_FRAMES * 1000000ull * ticks / rate_clock_hz;
   stats.min_remaining_us = stats.block_us;
   stats.latency_frames = PIKO_AUDIO_LATENCY_FRAMES;
   gpio_set_function(pin, GPIO_FUNC_PWM);
@@ -156,9 +162,9 @@ void piko_audio_output_init(uint audio_pin, uint32_t sample_rate, PikoAudioRende
   pwm_init(slice, &config, false);
   silence();
   pwm_set_enabled(slice, true);
+  pwm_config_set_wrap(&config, ticks / kWritesPerFrame - 1);
+  for (uint pacer : kPacer) pwm_init(pacer, &config, false);
   output_lock = spin_lock_instance(spin_lock_claim_unused(true));
-  timer = dma_claim_unused_timer(true);
-  dma_timer_set_fraction(timer, rate.numerator, rate.denominator);
   channels[0] = dma_claim_unused_channel(true);
   channels[1] = dma_claim_unused_channel(true);
   channel_mask = (1u << channels[0]) | (1u << channels[1]);
@@ -203,8 +209,22 @@ bool piko_audio_output_service() {
   int16_t pcm[PIKO_AUDIO_BLOCK_FRAMES];
   const uint32_t started = time_us_32();
   renderer(pcm, PIKO_AUDIO_BLOCK_FRAMES, block);
+#if PIKO_FIR_2X
+  // Only the foreground renderer owns history. A discarded block is
+  // always followed by a new epoch, never by a continuation of its tail.
+  if (fir_epoch != block.epoch) {
+    fir = {};
+    fir_epoch = block.epoch;
+  }
+  for (size_t i = 0; i < PIKO_AUDIO_BLOCK_FRAMES; ++i) {
+    const auto pair = fir.push(pcm[i]);
+    buffers[index][2 * i] = static_cast<uint32_t>(piko_pcm::to_pwm(pair.even, wrap)) << shift;
+    buffers[index][2 * i + 1] = static_cast<uint32_t>(piko_pcm::to_pwm(pair.odd, wrap)) << shift;
+  }
+#else
   for (size_t i = 0; i < PIKO_AUDIO_BLOCK_FRAMES; ++i)
     buffers[index][i] = static_cast<uint32_t>(piko_pcm::to_pwm(pcm[i], wrap)) << shift;
+#endif
   const uint32_t elapsed = time_us_32() - started;
 
   bool committed = false;
@@ -217,10 +237,10 @@ bool piko_audio_output_service() {
       underrun_locked();
     } else {
       const uint32_t remaining = dma_hw->ch[partner].transfer_count;
-      const uint32_t remaining_us = frame_period_q32 * remaining >> 32;
+      const uint32_t remaining_us = (frame_period_q32 * remaining / kWritesPerFrame) >> 32;
       if (remaining_us < stats.min_remaining_us) stats.min_remaining_us = remaining_us;
       __dmb();
-      dma_channel_set_trans_count(completed, PIKO_AUDIO_BLOCK_FRAMES, false);
+      dma_channel_set_trans_count(completed, kBlockWords, false);
       // CTRL_TRIG would start now; AL1_CTRL only arms the next chain.
       hw_set_bits(&dma_hw->ch[completed].al1_ctrl, DMA_CH0_CTRL_TRIG_EN_BITS);
       pending_buffer = -1;

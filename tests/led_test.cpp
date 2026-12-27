@@ -11,9 +11,12 @@ static uint16_t level(uint pin) {
 int main() {
   // Sentinel audio slice must survive LED initialization and all updates.
   pwm_config audio = pwm_get_default_config();
-  pwm_config_set_wrap(&audio, 2770);
+  pwm_config_set_wrap(&audio, 3015);
   pwm_init(2, &audio, true);
-  pwm_set_gpio_level(20, 1385);
+  pwm_set_gpio_level(20, 1508);
+  pwm_config_set_wrap(&audio, 6031);
+  pwm_init(3, &audio, true);
+  pwm_init(4, &audio, true);
   LEDArray leds;
   leds.Init();
   for (uint pin = 12; pin < 20; ++pin) {
@@ -38,8 +41,10 @@ int main() {
   for (uint pin = 12; pin < 20; ++pin) assert(level(pin) == 0);
   leds.On(3);
   for (uint pin = 12; pin < 20; ++pin) assert(level(pin) == (pin == 15 ? 256 : 0));
-  assert(pwm_hw->slice[2].wrap == 2770 && level(20) == 1385);
+  assert(pwm_hw->slice[2].wrap == 3015 && level(20) == 1508);
   assert(pwm_hw->slice[2].enabled);
+  for (uint i = 3; i <= 4; ++i)
+    assert(pwm_hw->slice[i].enabled && pwm_hw->slice[i].wrap == 6031);
 
   PikoLedReadout readout;
   assert(!readout.active(0));

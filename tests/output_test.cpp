@@ -63,7 +63,10 @@ void render(int16_t* frames, size_t count, const PikoAudioBlock& block) {
 void check_stopped() {
   check(!fake_dma.ch[0].busy && !fake_dma.ch[1].busy, "both DMA channels stop");
   check(fake_dma.ints0.bits == 0, "abort completion acknowledged");
-  check(fake_pwm.slice[2].cc == 1385, "stop writes correct midpoint");
+  check(fake_pwm.slice[2].cc == 1508 && fake_pwm.slice[2].enabled,
+        "stop leaves the carrier running at midpoint");
+  check(!fake_pwm.slice[3].enabled && !fake_pwm.slice[4].enabled && fake_pwm.slice[7].enabled,
+        "stop disables only the audio pacers");
 }
 void start() {
   const uint before = render_calls;
@@ -74,6 +77,7 @@ void start() {
 }
 
 int main() {
+  pwm_set_enabled(7, true);
   piko_audio_output_init(20, 22050, render, [] {
     check(!fake_dma.ch[0].busy && !fake_dma.ch[1].busy, "stop hook runs after DMA retirement");
     ++stopped_calls;
@@ -82,15 +86,20 @@ int main() {
           "control snapshot precedes capture of new-stream timestamped commands");
     ++started_calls;
   });
-  check(fake_pwm.slice[2].wrap == 2770 && fake_pwm.slice[2].enabled, "48 kHz PWM at 133 MHz");
-  check(fake_numerator == 4 && fake_denominator == 24127, "independent DMA sample timer");
+  check(fake_pwm.slice[2].wrap == 3015 && fake_pwm.slice[2].enabled, "44.098 kHz PWM at 133 MHz");
   check(render_calls == 0, "init does not read bank");
   piko_audio_output_service();
+  check(fake_pwm.en == 0x9c, "both pacers, audio and pre-existing LED remain enabled");
+  check(fake_dma.ch[0].dreq != fake_dma.ch[1].dreq, "each channel has a dedicated DREQ");
   check(render_calls == 0 && fake_dma.ch[0].busy && !fake_dma.ch[1].busy, "prime silence without speculative render");
   for (const auto& ch : fake_dma.ch) {
     check(ch.ring_bits == 7 && reinterpret_cast<uintptr_t>(ch.read_addr) % 128 == 0, "bounded aligned DMA read ring");
     check(ch.data_size == DMA_SIZE_32 && ch.read_increment && !ch.write_increment, "DMA transfer config");
-    check(ch.read_addr[0] == 1385 && ch.read_addr[1] == 1385, "startup silence");
+    check(ch.read_addr[0] == 1508 && ch.read_addr[1] == 1508, "startup silence");
+    check(ch.dreq == 27 || ch.dreq == 28, "DMA is paced by PWM 3 and 4");
+    const auto& pacer = fake_pwm.slice[ch.dreq - 24];
+    check(pacer.wrap == 6031 && pacer.wrap - pacer.ctr + 128 ==
+          fake_pwm.slice[2].wrap - fake_pwm.slice[2].ctr, "data arrives before every second latch");
   }
   check(piko_audio_output_service() && render_calls == 1, "prime second block in foreground");
   for (uint i = 0; i < 10; ++i) {
@@ -101,7 +110,7 @@ int main() {
     fake_us += 10;
     check(piko_audio_output_service(), "foreground commits completed buffer");
     const auto* pcm = fake_dma.ch[i % 2].read_addr;
-    check(pcm[0] == 0 && pcm[1] == 2770 && pcm[2] == 1385, "PCM to PWM endpoints and silence");
+    check(pcm[0] == 0 && pcm[1] == 3015 && pcm[2] == 1508, "PCM to PWM endpoints and silence");
     check(!fake_dma.ch[i % 2].busy && fake_dma.ch[(i + 1) % 2].busy,
           "refill only arms completed channel; it must not trigger alongside partner");
   }
@@ -109,14 +118,14 @@ int main() {
   check(stats.blocks == 11 && stats.underruns == 0 && render_calls == 11, "alternating buffers are refilled");
   check(stats.max_render_us == 25 && stats.block_us == 1451 && stats.min_remaining_us > 0, "render timing stats");
   check(stats.max_service_delay_us == 10, "foreground service latency is measured separately");
-  // Two IRQ stamps from the same clock-probe run. Compare differences so
-  // the unknown timer phase at startup cancels. Allow integer-us sampling.
+  // Over the clock-probe interval the schedule must track two carrier
+  // periods per sample, with no free-running DMA timer correction.
   constexpr uint64_t blocks = 262188 - 7704;
-  constexpr double measured_us = blocks * (193016.0 / 133) + (1958 - 45);
+  const double measured_us = blocks * 32 * 2 * (fake_pwm.slice[2].wrap + 1) / 133.0;
   const double scheduled_us = (last_period_q32 * 32 * blocks) / 4294967296.0;
   check(scheduled_us > measured_us - 2 && scheduled_us < measured_us + 2,
-        "the sample timeline follows the measured chain over 369 seconds");
-  check(stats.sample_rate_millihz == 22049871, "report the effective frame rate");
+        "the sample timeline follows the PWM clock over 369 seconds");
+  check(stats.sample_rate_millihz == 22049071, "report the effective frame rate");
   piko_audio_output_pause(PIKO_AUDIO_PAUSE_BANK, true);
   check(piko_audio_output_stats().pauses == 1, "running DMA pause is counted");
   check_stopped();

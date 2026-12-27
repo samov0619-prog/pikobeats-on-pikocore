@@ -14,6 +14,9 @@ void check(bool value, const char* message) {
 }
 void schedule(uint32_t us, uint8_t phase = 0, uint32_t stream = 1) {
   PikoSyncEvent e{stream, us, phase};
+  e.mask = 0x81;
+  e.velocities[0] = 31;
+  e.velocities[7] = 125;
   piko_sync_output_schedule(e);
 }
 }
@@ -23,6 +26,8 @@ int main() {
   piko_sync_output_init(21, [](const PikoSyncEvent& e) {
     check(!fake_lock.held && !fake_masked, "phase callback is outside output lock / IRQ mask");
     check(e.epoch == epoch, "only the active stream may update the display");
+    check(e.mask == 0x81 && e.velocities[0] == 31 && e.velocities[7] == 125,
+          "both track hits and their captured levels survive until the deadline");
     ++fired;
     last_fired_us = fake_wall_us;
   });

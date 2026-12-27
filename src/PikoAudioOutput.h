@@ -3,6 +3,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if PIKO_FIR_2X
+#include "PikoFir2x.h"
+constexpr size_t PIKO_AUDIO_FILTER_DELAY = piko_pcm::Fir2x::kDelayFrames;
+#else
+constexpr size_t PIKO_AUDIO_FILTER_DELAY = 0;
+#endif
+
 constexpr size_t PIKO_AUDIO_BLOCK_FRAMES = 32;
 #ifndef PIKO_AUDIO_RENDER_GUARD_FRAMES
 #define PIKO_AUDIO_RENDER_GUARD_FRAMES 32
@@ -11,7 +18,7 @@ static_assert(PIKO_AUDIO_RENDER_GUARD_FRAMES >= 0 &&
               PIKO_AUDIO_RENDER_GUARD_FRAMES <= PIKO_AUDIO_BLOCK_FRAMES,
               "Render guard must fit the two-buffer pipeline");
 constexpr size_t PIKO_AUDIO_LATENCY_FRAMES =
-    PIKO_AUDIO_BLOCK_FRAMES + PIKO_AUDIO_RENDER_GUARD_FRAMES;
+    PIKO_AUDIO_BLOCK_FRAMES + PIKO_AUDIO_RENDER_GUARD_FRAMES + PIKO_AUDIO_FILTER_DELAY;
 
 enum PikoAudioPause : uint32_t {
   PIKO_AUDIO_PAUSE_BANK = 1,
@@ -34,8 +41,8 @@ struct PikoAudioOutputStats {
 
 struct PikoAudioBlock {
   uint32_t epoch;
-  // Q32 microseconds, wrapping with time_us_32(). Output is latency_frames
-  // after input; the first block may include a silent pre-stream prefix.
+  // Q32 microseconds, wrapping with time_us_32(). latency_frames includes
+  // the filter's group delay, in input frames, for output event deadlines.
   uint64_t input_time_q32;
   uint64_t us_per_frame_q32;
   uint32_t latency_frames;

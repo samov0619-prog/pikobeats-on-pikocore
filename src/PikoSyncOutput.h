@@ -6,6 +6,10 @@
 struct PikoSyncEvent {
   uint32_t epoch = 0, due_us = 0;
   uint8_t phase = 0;
+#if PIKO_USB_MIDI_OUT
+  uint8_t mask = 0;
+  uint8_t velocities[8]{};
+#endif
 };
 struct PikoSyncStats { uint32_t dropped, max_late_us; };
 using PikoSyncFired = void (*)(const PikoSyncEvent&);

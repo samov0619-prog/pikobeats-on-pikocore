@@ -20,10 +20,10 @@ On the Lenovo NixOS `laptop`, use the existing device-specific access first.
 for activation and troubleshooting. Verify live permissions after reconnecting:
 editing the Nix configuration alone does not grant access.
 The `U` → BOOTSEL → unprivileged load/readback → reboot → `D` cycle was
-verified with `2e8a:4009` on this laptop on 2026-12-27. Use this path before
+verified with `2e8a:4009` and `2e8a:4001` on this laptop on 2026-12-27. Use this path before
 asking for a physical reset or user-run deployment.
 
-- **Application mode** (Core `2e8a:4001`, older/legacy `2e8a:4009`, product
+- **Application mode** (CDC only `2e8a:4001`, CDC + MIDI `2e8a:4009`, product
   `pikocore` in both cases): discover the current
   `/dev/ttyACM*` and USB path, never assume `ttyACM0`. Disconnect the browser
   loader first if it owns the port. No BOOTSEL or sudo is needed for sample
@@ -32,10 +32,11 @@ asking for a physical reset or user-run deployment.
   stats without stopping audio; `R` reads the bank and pauses playback.
   `W` replaces the whole bank; `E` erases its header. For individual sample
   edits preserve the rest of the bank and confirm the resulting PCM by Read.
-- **Core is not a USB-MIDI controller.** It uses CDC for banks, stats, Boot
-  and optional parameter control. `D` no longer includes `MIDI_DROPPED` or
-  `MIDI_EXPIRED`. Preserve analog Sync and the separate GPIO clock input.
-  For historical MIDI output work see `CORE_AUDIO.md` and commit `5a1543a`.
+- **Keep USB-MIDI OUT** in the main firmware and as a PikoBeats build option.
+  Clean builds default to CDC only; use `PIKO_USB_MIDI_OUT=ON` for MIDI.
+  Legacy always exposes MIDI. `D` includes `MIDI_DROPPED` and `MIDI_EXPIRED`
+  in clean MIDI builds. Preserve analog Sync and the separate GPIO clock input.
+  See `CORE_AUDIO.md` for the tested images and MIDI timing limitations.
 - **Repeatable test settings**: on firmware built with `PIKO_USB_CONTROL=ON`
   use `python3 tools/piko_control.py show` and, for requested RAM edits, `set`
   from the project root. With several boards pass `--usb-path` before the
