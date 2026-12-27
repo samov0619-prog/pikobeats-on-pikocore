@@ -6,7 +6,9 @@ const stats = 'AUDIO DMA SR_MILLIHZ 22049871 PWM_HZ 47997 BLOCK_FRAMES 32 BLOCK_
 
 // Exercise the real readLoop and command methods with Web Streams. Each later
 // fragment arrives in another event-loop task, just like Web Serial USB reads.
-function mockPort(reply: (command: string, send: (text: string, splitAt?: number) => void) => void, productId = 0x4001) {
+function mockPort(reply: (
+  command: string, send: (text: string, splitAt?: number) => void, receiver: ReadableStreamDefaultController<Uint8Array>,
+) => void, productId = 0x4001) {
   let receiver: ReadableStreamDefaultController<Uint8Array>;
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const commands: string[] = [];
@@ -32,7 +34,7 @@ function mockPort(reply: (command: string, send: (text: string, splitAt?: number
       write(bytes) {
         const command = new TextDecoder().decode(bytes);
         commands.push(command);
-        reply(command, send);
+        reply(command, send, receiver);
       },
     }),
     open: vi.fn(async () => {}),
@@ -112,4 +114,60 @@ describe('fragmented Web Serial replies', () => {
       await serial.disconnect();
     }
   }, 10000);
+
+  it.each(['header', 'payload', 'terminator'])('ends an interrupted bank read during the %s and reconnects', async stage => {
+    mockPort((command, send, receiver) => {
+      if (command === 'X') send('SYNC\n');
+      if (command !== 'R') return;
+      send(stage === 'header' ? '\x03\0' : stage === 'payload' ? '\x03\0\0\0a' : '\x03\0\0\0abcDO');
+      setTimeout(() => receiver.close(), 5);
+    });
+    const serial = new PikocoreSerial();
+    serial.onConnectionLost = vi.fn();
+    await serial.connect();
+    await expect(serial.readBank()).rejects.toThrow('Serial connection closed');
+    expect(serial.connected()).toBe(false);
+    expect(serial.onConnectionLost).toHaveBeenCalledOnce();
+    mockPort((command, send) => {
+      if (command === 'X') send('SYNC\n');
+      if (command === 'R') send('\x03\0\0\0xyzDONE\n');
+    });
+    await serial.connect();
+    expect(await serial.readBank()).toEqual(encoder.encode('xyz'));
+    await serial.disconnect();
+    expect(serial.onConnectionLost).toHaveBeenCalledOnce();
+  }, 3000);
+
+  it('fails promptly on stream error instead of waiting for the final upload acknowledgement', async () => {
+    const commands = mockPort((command, send, receiver) => {
+      if (command === 'X') send('SYNC\n');
+      if (command === 'W') send('OK\n');
+      if (command === 'sample') setTimeout(() => receiver.error(new Error('USB unplugged')), 10);
+    });
+    const serial = new PikocoreSerial();
+    await serial.connect();
+    await expect(serial.writeBank(encoder.encode('sample'))).rejects.toThrow('USB unplugged');
+    expect(serial.connected()).toBe(false);
+    expect(commands.filter(c => c === 'W')).toHaveLength(1);
+    await serial.disconnect();
+  }, 2500);
+
+  it('reports an idle disconnect and ignores intentional port closes', async () => {
+    let unplug!: () => void;
+    mockPort((command, send, receiver) => {
+      if (command === 'X') send('SYNC\n');
+      if (command === 'D') {
+        send(`${stats}\n`);
+        unplug = () => receiver.close();
+      }
+    });
+    const serial = new PikocoreSerial();
+    const lost = new Promise<Error>(resolve => { serial.onConnectionLost = resolve; });
+    await serial.connect();
+    await serial.audioStats();
+    unplug();
+    expect((await lost).message).toContain('closed');
+    expect(serial.connected()).toBe(false);
+    await serial.disconnect();
+  }, 2500);
 });

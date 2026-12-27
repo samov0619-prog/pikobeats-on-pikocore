@@ -21,6 +21,48 @@ read more here: https://pikocore.com
 
 ## usage
 
+### PikoBeats Core
+
+The Core candidate is a PCM16, eight-track sequencer, not the original
+pikocore loop player. Build D32 with:
+
+```fish
+devenv shell -- bash -lc 'cmake -S . -B build -G Ninja -DPIKO_CLEAN_AUDIO=ON -DPIKO_FIR_2X=ON -DPIKO_USB_MIDI_OUT=OFF -DPIKO_USB_CONTROL=OFF -DPIKO_AUDIO_RENDER_GUARD_FRAMES=32 && cmake --build build'
+```
+
+Run this in the repository root. The program-only `build/pikocore.uf2` leaves
+the sample bank and saved Extended sessions intact.
+
+| Hold | PRG | A | B |
+|---|---|---|---|
+| Track 1–8 | Sample | Pattern (resets phase) | 16-step rotation |
+| SHIFT alone | Tempo 50–305 BPM | Selected track pitch ½×–2× | Selected track level |
+| SHIFT + track 1 | Master | — | — |
+| SHIFT + track 2 | Clock source | — | — |
+
+Clock source: PRG left selects internal tempo with automatic analog Sync IN;
+right selects GPIO MIDI clock. This is separate from optional USB-MIDI OUT.
+Sample and pattern selectors use equal-width zones, first at the left stop,
+last at the right stop, without wrapping. PRG selects only slots in the
+current bank. If a smaller bank no longer contains a track's assigned slot,
+that track is silent and its LED does not flash; hold the track and move PRG
+to assign an available sample. Assignment numbers are otherwise preserved.
+
+B has 16 equal-width positions: rotate the selected pattern by 0–15 whole
+sixteenth-note steps. It does not restart the transport or accumulate turns.
+Symmetric patterns can sound identical at several positions; positions are
+not deduplicated. Changing A resets the rotation to zero.
+
+Core has no effect pages, double-SHIFT pages, session pickers or settings
+writes. Unassigned SHIFT chords do nothing. Settings are RAM-only and return
+to defaults on reboot. Existing saved sessions are not erased or loaded.
+After losing external clock for more than two seconds, old voices are cleared;
+the first returning pulse starts the pattern at its first step.
+
+The loader uses PCM16 v3 at 22,050 Hz. Its bundled legacy firmware downloads
+are **not** Core D32 images. See `CORE_AUDIO.md` for verified images, timing
+measurements and remaining hardware acceptance limits.
+
 ### prerequisites
 
 First install Go and then install pre-reqs:

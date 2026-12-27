@@ -20,6 +20,14 @@ struct Voice {
   bool isPlaying;
 };
 
+template <size_t N>
+inline void stop_voices(Voice (&voices)[N]) {
+  for (auto& voice : voices) {
+    voice.isPlaying = false;
+    voice.sampleindex = 0;
+  }
+}
+
 inline int32_t divide_nearest(int32_t value, int32_t divisor) {
   // All callers have bounded values strictly inside INT32_MIN..INT32_MAX.
   return value >= 0 ? (value + divisor / 2) / divisor

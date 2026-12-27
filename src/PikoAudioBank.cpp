@@ -119,11 +119,11 @@ void piko_flash_write_end(uint32_t interrupt_state) {
 void piko_audio_bank_rescan() {
   const PikoBankHeader* header = flash_header();
   bank_valid = false;
-  sample_count = 0;
   audio_bytes = 0;
   memset(samples, 0, sizeof(samples));
 
   if (!piko_bank_header_valid(*header, audio_capacity_bytes)) {
+    __atomic_store_n(&sample_count, 0u, __ATOMIC_RELEASE);
     return;
   }
 
@@ -139,9 +139,11 @@ void piko_audio_bank_rescan() {
     sanitize_name(samples[i].name, sizeof(samples[i].name));
   }
 
-  sample_count = header->sample_count;
   audio_bytes = header->audio_bytes;
   bank_valid = true;
+  // Rendering is paused during the rescan, but the panel keeps polling on
+  // core 0. Publish the entire selector range in one step after validation.
+  __atomic_store_n(&sample_count, header->sample_count, __ATOMIC_RELEASE);
 }
 
 bool piko_audio_bank_valid() {
@@ -167,7 +169,7 @@ void piko_audio_bank_set_mutating(bool mutating) {
 }
 
 uint32_t piko_audio_sample_count() {
-  return bank_valid ? sample_count : 0u;
+  return __atomic_load_n(&sample_count, __ATOMIC_ACQUIRE);
 }
 
 uint32_t piko_audio_audio_bytes() {

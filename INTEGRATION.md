@@ -191,7 +191,7 @@ kick, snare, closed hat, open hat, clap, tom, percussion, crash. После за
 |------------|-------------------------------|
 | PRG        | сэмпл трека                   |
 | A          | паттерн (таблица 54 гру́вов)  |
-| B          | 64-фазовый groove shift трека |
+| B          | Core: поворот на 0–15 шагов; legacy: 64-фазовый groove shift |
 
 Удержать SHIFT (USR / GPIO 24):
 
@@ -201,7 +201,13 @@ kick, snare, closed hat, open hat, clap, tom, percussion, crash. После за
 | A          | питч выбранного трека (±1 окт)|
 | B          | громкость выбранного трека    |
 
-Плюшки pikocore (на SHIFT-страницах, чтобы не мешать основному UX):
+В Core B имеет 16 равных зон по целым шестнадцатым, без накопления поворота.
+Симметричные рисунки могут совпадать при разных сдвигах.
+
+Далее — legacy-страницы FX и сессий; в Core их нет. В Core сохранены только
+SHIFT + кнопка0 / PRG (master) и SHIFT + кнопка1 / PRG (источник clock).
+
+Плюшки pikocore (на legacy SHIFT-страницах):
 - **SHIFT + кнопка0**: PRG = мастер-громкость, A = LPF cutoff, B = distortion.
 - **Короткий SHIFT, затем удерживать SHIFT + кнопка0**: B = global FAT. Он
   добавляет drive к включённому distortion и лёгкий post-FX makeup; при

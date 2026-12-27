@@ -35,7 +35,7 @@ void render(int16_t* pcm, size_t count, const PikoAudioBlock& block) {
   cursor.render(transport, block.input_time_q32, period, count,
       [](uint32_t us, piko_sequence::Event& e) { return events.pop_due(us, e); },
       [&](uint8_t, size_t i) { pcm[i] = 12345; },
-      [](uint8_t) {}, [](size_t) {}, true, block.silent_prefix_frames);
+      [](uint8_t) {}, [] {}, [](size_t) {}, true, block.silent_prefix_frames);
   // The second edge at 1100 us falls on input frame 25.
   check(pcm[calls == 0 ? guard : guard + 25 - 32] == 12345,
         "first and subsequent captured edges select the expected DMA frame");

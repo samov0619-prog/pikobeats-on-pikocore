@@ -65,6 +65,14 @@ class Transport {
   uint16_t bpm_ = 120;
   static constexpr uint32_t timeout_us = 2000000;
 
+  template <typename Clear>
+  void expire(uint32_t us, Clear clear) {
+    if (have_pulse && (uint32_t)(us - last_pulse) > timeout_us) {
+      playing = have_pulse = false;
+      clear();
+    }
+  }
+
   template <typename Emit>
   void phase(bool pulse, bool reset, Emit emit) {
     const int16_t next = piko_timing::next_phase(phase_, external_, pulse, reset);
@@ -89,10 +97,11 @@ class Transport {
   bool external() const { return external_; }
   bool running() const { return enabled && (!external_ || playing); }
 
-  template <typename Emit>
-  void event(Event e, uint32_t effective_us, Emit emit) {
+  template <typename Emit, typename Clear>
+  void event(Event e, uint32_t effective_us, Emit emit, Clear clear) {
     switch (e.kind) {
       case Kind::Mode:
+        clear();
         midi_ = e.value != 0;
         external_ = midi_;
         playing = have_pulse = have_phase = false;
@@ -100,17 +109,19 @@ class Transport {
         return;
       case Kind::Tempo:
         // Account for elapsed time at the old tempo before changing its slope.
-        tick(effective_us, emit);
+        tick(effective_us, emit, clear);
         set_bpm(e.value);
         return;
       case Kind::Start:
       case Kind::MidiStart:
+        clear();
         enabled = true;
         external_ = e.kind == Kind::MidiStart;
         playing = have_pulse = have_phase = false;
         clock.reset(effective_us);
         return;
       case Kind::Stop:
+        clear();
         enabled = false;
         clock.reset(effective_us);
         return;
@@ -123,8 +134,11 @@ class Transport {
         if (!midi_) return;
         break;
     }
+    // The returning pulse can land on the very first frame past the
+    // deadline, before tick() gets a chance to observe the timeout.
+    expire(e.us, clear);
     const uint32_t gap = e.us - last_pulse;
-    const bool first = !have_pulse || gap > timeout_us;
+    const bool first = !have_pulse;
     external_ = playing = have_pulse = true;
     last_pulse = e.us;
     bool boundary = true, reset_phase = first;
@@ -153,10 +167,9 @@ class Transport {
     }
   }
 
-  template <typename Emit>
-  void tick(uint32_t us, Emit emit) {
-    if (external_ && have_pulse && (uint32_t)(us - last_pulse) > timeout_us)
-      playing = false;
+  template <typename Emit, typename Clear>
+  void tick(uint32_t us, Emit emit, Clear clear) {
+    expire(us, clear);
     if (!running()) {
       clock.reset(us);
       return;
@@ -181,9 +194,9 @@ class RenderCursor {
   uint32_t epoch_ = 0, last_us = 0;
  public:
   void reset(uint32_t epoch, uint32_t start_us) { epoch_ = epoch; last_us = start_us; }
-  template <typename Source, typename Phase, typename Note, typename Sample>
+  template <typename Source, typename Phase, typename Note, typename Clear, typename Sample>
   RenderStats render(Transport& transport, uint64_t time_q32, uint64_t period_q32,
-                     size_t count, Source source, Phase phase, Note note,
+                     size_t count, Source source, Phase phase, Note note, Clear clear,
                      Sample sample, bool bank_ready = true, size_t silent_prefix = 0) {
     RenderStats stats;
     for (size_t i = 0; i < count; ++i, time_q32 += period_q32) {
@@ -203,10 +216,10 @@ class RenderCursor {
           if (late > stats.max_late_us) stats.max_late_us = late;
           effective = us;
         }
-        transport.event(event, effective, emit);
+        transport.event(event, effective, emit, clear);
         if (event.kind == Kind::Note && transport.running()) note(event.value);
       }
-      if (bank_ready) transport.tick(us, emit);
+      if (bank_ready) transport.tick(us, emit, clear);
       sample(i);
       last_us = us;
     }

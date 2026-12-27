@@ -63,6 +63,12 @@ target_compile_definitions(piko_led_test PRIVATE PIKO_CLEAN_AUDIO=1)
 target_compile_options(piko_led_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME leds COMMAND piko_led_test)
 
+add_executable(piko_panel_test panel_test.cpp)
+target_include_directories(piko_panel_test PRIVATE .. ../src)
+target_compile_definitions(piko_panel_test PRIVATE PIKO_CLEAN_AUDIO=1)
+target_compile_options(piko_panel_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME core_panel COMMAND piko_panel_test)
+
 add_executable(piko_control_test control_test.cpp)
 target_include_directories(piko_control_test PRIVATE .. ../src)
 target_compile_options(piko_control_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)

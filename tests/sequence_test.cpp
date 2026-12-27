@@ -13,6 +13,7 @@ void check(bool value, const char* message) {
   }
 }
 constexpr uint32_t kEpoch = 7;
+void no_voices() {}
 const uint64_t period = piko_timing::divide_q32(6032, 133);  // two carrier periods per sample
 struct ImpulseBank {
   uint32_t count() const { return 1; }
@@ -57,6 +58,7 @@ struct Harness {
           v.sampleindex = 0;
           v.isPlaying = true;
         },
+        [&] { piko_pcm::stop_voices(voices); },
         [&](size_t) {
           pcm.push_back(transport.running()
               ? piko_pcm::clip(piko_pcm::render_mix(voices, ImpulseBank{}, 1024)) : 0);
@@ -186,25 +188,75 @@ void tempo_changes_and_modes() {
   auto emit = [&](uint8_t) { phase_us.push_back(current_us); };
   for (; current_us <= 40000; ++current_us) {
     if (current_us == 10001)
-      t.event({current_us, piko_sequence::Kind::Tempo, 240}, current_us, emit);
-    t.tick(current_us, emit);
+      t.event({current_us, piko_sequence::Kind::Tempo, 240}, current_us, emit, no_voices);
+    t.tick(current_us, emit, no_voices);
   }
   check(phase_us.size() == 3 && phase_us[1] == 20626 && phase_us[2] == 36251,
         "tempo change retains phase progress and accounts old tempo to its timestamp");
-  t.event({40001, piko_sequence::Kind::Mode, 1}, 40001, emit);
+  t.event({40001, piko_sequence::Kind::Mode, 1}, 40001, emit, no_voices);
   check(t.midi() && !t.running(), "selecting MIDI waits for a real clock, not a free-running beat");
-  t.tick(60000, emit);
+  t.tick(60000, emit, no_voices);
   check(phase_us.size() == 3, "no invented phase while waiting for MIDI");
-  t.event({61000, piko_sequence::Kind::MidiClock}, 61000, emit);
+  t.event({61000, piko_sequence::Kind::MidiClock}, 61000, emit, no_voices);
   check(t.running() && phase_us.size() == 4, "MIDI clock re-arms transport");
-  t.event({62000, piko_sequence::Kind::Stop}, 62000, emit);
-  t.event({63000, piko_sequence::Kind::MidiClock}, 63000, emit);
+  t.event({62000, piko_sequence::Kind::Stop}, 62000, emit, no_voices);
+  t.event({63000, piko_sequence::Kind::MidiClock}, 63000, emit, no_voices);
   check(!t.running() && phase_us.size() == 4, "clock pulses cannot undo explicit stop");
-  t.event({64000, piko_sequence::Kind::Mode, 0}, 64000, emit);
+  t.event({64000, piko_sequence::Kind::Mode, 0}, 64000, emit, no_voices);
   check(!t.running() && !t.midi(), "source change preserves stop state");
-  t.event({65000, piko_sequence::Kind::Start}, 65000, emit);
-  t.tick(65000, emit);
+  t.event({65000, piko_sequence::Kind::Start}, 65000, emit, no_voices);
+  t.tick(65000, emit, no_voices);
   check(t.running() && phase_us.size() == 5, "explicit restart emits phase zero on its sample");
+}
+
+void surviving_tails() {
+  using namespace piko_sequence;
+  struct LongBank {
+    uint32_t count() const { return 2; }
+    uint32_t length(uint16_t) const { return 100000; }
+    int16_t read(uint16_t slot, uint32_t) const { return slot ? 500 : 1000; }
+  };
+  for (auto source : {Kind::Analog, Kind::MidiClock}) {
+    for (uint32_t gap : {2000000u, 2000001u, 2200000u}) {
+      Transport transport;
+      RenderCursor cursor;
+      Events<8> events;
+      piko_pcm::Voice voices[2]{{0, 1000, 0, 4096, false}, {1, 1000, 0, 4096, false}};
+      transport.reset(0, 120, source == Kind::MidiClock, true, true);
+      cursor.reset(kEpoch, 0);
+      events.push({0, source, 0, kEpoch});
+      events.push({gap, source, 0, kEpoch});
+      events.push({gap + 100, Kind::Stop, 0, kEpoch});
+      events.push({gap + 100, Kind::Start, 0, kEpoch});
+      events.push({gap + 200, Kind::Mode, 1, kEpoch});
+      events.push({gap + 200, Kind::MidiClock, 0, kEpoch});
+      bool first = true;
+      auto frame = [&](uint32_t us) {
+        int16_t value = 0;
+        cursor.render(transport, uint64_t(us) << 32, period, 1,
+            [&](uint32_t now, Event& e) { return events.pop_due(now, e); },
+            [&](uint8_t phase, size_t) {
+              if (phase != 0) return;
+              auto& v = voices[first ? 0 : 1];
+              v.sampleindex = 0;
+              v.isPlaying = true;
+              first = false;
+            }, [](uint8_t) {}, [&] { piko_pcm::stop_voices(voices); },
+            [&](size_t) {
+              if (transport.running()) value = piko_pcm::render_mix(voices, LongBank{}, 1024);
+            });
+        return value;
+      };
+      check(frame(0) == 1000 && frame(1999999) == 1000, "tail plays up to the Sync timeout");
+      if (gap > 2100000)
+        check(frame(2100000) == 0 && !voices[0].isPlaying, "timeout retires rather than freezes the voice");
+      check(frame(gap) == (gap == 2000000 ? 1000 : 500), "reset precedes fresh hits even on first frame past timeout");
+      voices[0].isPlaying = true;
+      check(frame(gap + 100) == 500, "same-frame Stop/Start clears the previous hit");
+      voices[0].isPlaying = true;
+      check(frame(gap + 200) == 500, "switching source clears voices before a coincident clock");
+    }
+  }
 }
 
 void tempo_and_timeout() {
@@ -225,7 +277,7 @@ void tempo_and_timeout() {
             check(units >= target && units - target < 46ull * bpm * 4,
                   "internal tempo is sample-accurate without block/timer quantization");
             ++phases;
-          }, [](uint8_t) {}, [](size_t) {});
+          }, [](uint8_t) {}, no_voices, [](size_t) {});
       time += period * 32;
     }
     check(phases > 300, "tempo test covers multiple bars");
@@ -234,10 +286,10 @@ void tempo_and_timeout() {
   t.reset(0, 120, false, true, true);
   uint32_t steps = 0;
   auto emit = [&](uint8_t p) { if (p % 4 == 0) ++steps; };
-  t.event({0, piko_sequence::Kind::Analog}, 0, emit);
-  for (uint32_t us = 250; us <= 2100000; us += 250) t.tick(us, emit);
+  t.event({0, piko_sequence::Kind::Analog}, 0, emit, no_voices);
+  for (uint32_t us = 250; us <= 2100000; us += 250) t.tick(us, emit, no_voices);
   check(!t.running() && steps == 1, "missing external clock times out without invented steps");
-  t.event({2200000, piko_sequence::Kind::Analog}, 2200000, emit);
+  t.event({2200000, piko_sequence::Kind::Analog}, 2200000, emit, no_voices);
   check(t.running() && steps == 2, "first pulse after timeout restarts at a clean boundary");
 }
 }
@@ -249,6 +301,7 @@ int main() {
   midi_and_control();
   epochs_wrap_and_late();
   tempo_and_timeout();
+  surviving_tails();
   tempo_changes_and_modes();
   std::puts("PASS: production per-sample dispatch, PCM attacks, Sync/MIDI, latency, wrap, epochs and tempo");
 }

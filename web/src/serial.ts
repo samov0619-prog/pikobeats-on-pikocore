@@ -54,7 +54,8 @@ export class PikocoreSerial {
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private readBuffer = new Uint8Array(0);
   private waiters: Array<() => void> = [];
-  private closing = false;
+  private readFailure: Error | null = null;
+  onConnectionLost: ((error: Error) => void) | null = null;
   private logger: ((message: string) => void) | null = null;
   private suppressRxLog = false;
 
@@ -63,14 +64,17 @@ export class PikocoreSerial {
   }
 
   connected(): boolean {
-    return !!this.port && !!this.reader && !!this.writer;
+    return !!this.port && !!this.reader && !!this.writer && !this.readFailure;
   }
 
   async connect(): Promise<void> {
     if (!navigator.serial) {
       throw new Error('Web Serial is not available in this browser');
     }
-    this.port = await navigator.serial.requestPort({ filters: PIKOCORE_USB_FILTERS });
+    const port = await navigator.serial.requestPort({ filters: PIKOCORE_USB_FILTERS });
+    if (this.port) await this.closeCurrentPort(false);
+    this.port = port;
+    this.readFailure = null;
     const info = this.port.getInfo?.();
     this.log(`selected VID=${hex(info?.usbVendorId)} PID=${hex(info?.usbProductId)}`);
     await this.port.open({ baudRate: 115200, bufferSize: 4096 });
@@ -84,6 +88,7 @@ export class PikocoreSerial {
     await this.port.setSignals?.({ dataTerminalReady: true, requestToSend: true });
     this.log('DTR/RTS asserted');
     await delay(250);
+    if (this.readFailure) throw this.readFailure;
   }
 
   async disconnect(): Promise<void> {
@@ -114,7 +119,6 @@ export class PikocoreSerial {
   }
 
   private async closeCurrentPort(sendAbort: boolean): Promise<void> {
-    this.closing = true;
     const reader = this.reader;
     const writer = this.writer;
     const port = this.port;
@@ -123,7 +127,7 @@ export class PikocoreSerial {
     this.port = null;
     this.readBuffer = new Uint8Array(0);
     this.notify();
-    if (sendAbort) {
+    if (sendAbort && !this.readFailure) {
       try {
         await writer?.write(new Uint8Array([TRANSFER_ABORT]));
       } catch (_) {}
@@ -140,7 +144,6 @@ export class PikocoreSerial {
     try {
       await port?.close();
     } catch (_) {}
-    this.closing = false;
   }
 
   async sync(): Promise<void> {
@@ -163,7 +166,8 @@ export class PikocoreSerial {
         }
         try {
           await this.waitForNewData(this.readBuffer.length, Math.max(1, deadline - Date.now()));
-        } catch (_) {
+        } catch (error) {
+          if (!this.connected()) throw error;
           const lateIndex = findSequence(this.readBuffer, marker);
           if (lateIndex >= 0) {
             this.readBuffer = this.readBuffer.slice(lateIndex + marker.length);
@@ -227,7 +231,7 @@ export class PikocoreSerial {
     this.suppressRxLog = true;
     try {
       while (received < totalLen) {
-        if (this.readBuffer.length === 0) await this.waitForData(READ_TIMEOUT_MS);
+        if (this.readBuffer.length === 0) await this.waitForNewData(0, READ_TIMEOUT_MS);
         const chunk = Math.min(this.readBuffer.length, totalLen - received);
         data.set(this.readBuffer.slice(0, chunk), received);
         this.readBuffer = this.readBuffer.slice(chunk);
@@ -277,13 +281,15 @@ export class PikocoreSerial {
     await this.writeString('U');
     const line = await this.waitForLine(COMMAND_TIMEOUT_MS);
     if (line !== 'OK') throw new Error(`Bootloader reset rejected: ${line}`);
+    await this.closeCurrentPort(false);
   }
 
   private async readLoop(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> {
     try {
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (reader !== this.reader) return;
+        if (done) throw new Error('Serial connection closed');
         if (!value) continue;
         if (!this.suppressRxLog) this.log(`rx ${value.length} bytes: ${previewBytes(value)}`);
         const next = new Uint8Array(this.readBuffer.length + value.length);
@@ -293,7 +299,12 @@ export class PikocoreSerial {
         this.notify();
       }
     } catch (error) {
-      if (!this.closing) console.warn(error);
+      if (reader !== this.reader) return;
+      // Keep any complete reply already in the buffer, but wake commands
+      // that still need bytes rather than waiting for the transfer timeout.
+      this.readFailure = error instanceof Error ? error : new Error(String(error));
+      this.notify();
+      this.onConnectionLost?.(this.readFailure);
     }
   }
 
@@ -302,6 +313,7 @@ export class PikocoreSerial {
   }
 
   private async write(value: Uint8Array): Promise<void> {
+    if (this.readFailure) throw this.readFailure;
     if (!this.writer) throw new Error('Not connected');
     this.log(`tx ${value.length} bytes: ${previewBytes(value)}`);
     await this.writer.write(value);
@@ -313,28 +325,14 @@ export class PikocoreSerial {
     waiters.forEach((waiter) => waiter());
   }
 
-  private async waitForData(timeoutMs: number): Promise<void> {
-    if (this.readBuffer.length > 0) return;
-    await new Promise<void>((resolve, reject) => {
-      const waiter = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      const timer = window.setTimeout(() => {
-        this.waiters = this.waiters.filter((entry) => entry !== waiter);
-        this.log(`waitForData timeout after ${timeoutMs} ms`);
-        reject(new Error('Timed out waiting for serial data'));
-      }, timeoutMs);
-      this.waiters.push(waiter);
-    });
-  }
-
   private async waitForNewData(previousLength: number, timeoutMs: number): Promise<void> {
     if (this.readBuffer.length > previousLength) return;
+    if (!this.connected()) throw this.readFailure ?? new Error('Not connected');
     await new Promise<void>((resolve, reject) => {
       const waiter = () => {
         clearTimeout(timer);
-        resolve();
+        if (this.readBuffer.length > previousLength) resolve();
+        else reject(this.readFailure ?? new Error('Serial connection closed'));
       };
       const timer = window.setTimeout(() => {
         this.waiters = this.waiters.filter((entry) => entry !== waiter);
@@ -360,7 +358,8 @@ export class PikocoreSerial {
       const previousLength = this.readBuffer.length;
       try {
         await this.waitForNewData(previousLength, Math.max(1, waitUntil - now));
-      } catch (_) {
+      } catch (error) {
+        if (!this.connected()) throw error;
         if (this.readBuffer.length >= length) break;
         if (Date.now() < finalDeadline) continue;
         throw new Error('Timed out waiting for serial bytes');

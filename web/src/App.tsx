@@ -123,12 +123,19 @@ export function App() {
   }, [debugOpen]);
 
   useEffect(() => {
+    serial.onConnectionLost = (error) => {
+      setConnected(false);
+      setDevice(null);
+      setDeviceBank(null);
+      setStatus({ text: `Connection lost: ${error.message}`, kind: 'bad' });
+    };
     const closeSerial = () => {
       void serial.disconnect();
     };
     window.addEventListener('pagehide', closeSerial);
     window.addEventListener('beforeunload', closeSerial);
     return () => {
+      serial.onConnectionLost = null;
       window.removeEventListener('pagehide', closeSerial);
       window.removeEventListener('beforeunload', closeSerial);
       void serial.disconnect();
@@ -204,15 +211,23 @@ export function App() {
         setDevice(null);
         setConnected(false);
         setIncompatibleDevice(info);
-        setBankDirty(false);
         setProgress(0);
         setStatus({ text: 'Unsupported firmware metadata', kind: 'warn' });
         await serial.disconnect();
         serial.setLogger(null);
         return;
       }
+      // Reconnecting after a failed transfer must not replace the only
+      // remaining copy of the user's edits with a partial or empty bank.
+      if (bankDirty && samples.some((sample) => sample.sampleRate !== info.sampleRate)) {
+        throw new Error('Local edits use a different sample rate. Reconnect the original device to upload them.');
+      }
       setDevice(info);
       setConnected(true);
+      if (bankDirty) {
+        setStatus({ text: 'Reconnected. Local changes kept. Upload to retry or Read to replace them.', kind: 'warn' });
+        return;
+      }
       setStatus({ text: 'Downloading', kind: 'idle' });
       const bank = await readBankWithProgress();
       if (bank) {
@@ -236,7 +251,7 @@ export function App() {
       } catch (_) {}
       serial.setLogger(null);
       setConnected(false);
-      setBankDirty(false);
+      setDevice(null);
     } finally {
       setBusy(false);
     }
@@ -356,6 +371,7 @@ export function App() {
         await serial.sync();
         return await serial.info(true);
       } catch (error) {
+        if (!serial.connected()) throw error;
         lastError = error;
         await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
       }
@@ -440,6 +456,9 @@ export function App() {
   }
 
   async function addFiles(fileList: FileList | File[]) {
+    // Drop bypasses the disabled file input. A second import must not
+    // clear the busy flag while a bank transfer still owns the list.
+    if (busy) return;
     if (!connected || !device) {
       setStatus({
         text: incompatibleDevice ? 'Compatible firmware required before adding audio' : 'Connect to a pikocore before adding audio',
@@ -493,6 +512,7 @@ export function App() {
       // A failed upload may leave a partial bank. Require a fresh Read before
       // describing any later backup as the bank currently on the device.
       setDeviceBank(null);
+      setBankDirty(true);
       const eta = new Estimation({ progress: 0, total: blob.length });
       let lastEtaUpdate = 0;
       setProgress(0);
@@ -512,10 +532,21 @@ export function App() {
       });
       const info = await serial.info();
       setDevice(info);
+      if (info.sampleCount !== samples.length) {
+        throw new Error(`Expected ${samples.length} samples after upload, device reports ${info.sampleCount}. Read to verify.`);
+      }
       setBankDirty(false);
       setProgress(0);
       setUploadDetail(null);
-      setStatus({ text: 'Upload complete', kind: 'good' });
+      const smallerKit = info.bankVersion === 3 && info.sampleCount < device.sampleCount;
+      setStatus({
+        text: smallerKit
+          ? info.sampleCount === 0
+            ? 'Upload complete. The bank is empty. Add samples to play.'
+            : 'Upload complete. Tracks with missing samples are silent. Hold a track and turn PRG to select a sample.'
+          : 'Upload complete',
+        kind: 'good',
+      });
     } catch (error) {
       setStatus({ text: errorMessage(error), kind: 'bad' });
     } finally {
@@ -1066,13 +1097,6 @@ export function App() {
         onDragOver={(event) => event.preventDefault()}
         onDrop={(event) => {
           event.preventDefault();
-          if (!connected) {
-            setStatus({
-              text: incompatibleDevice ? 'Compatible firmware required before adding audio' : 'Connect to a pikocore before adding audio',
-              kind: 'warn',
-            });
-            return;
-          }
           void addFiles(event.dataTransfer.files);
         }}
       >
@@ -1087,6 +1111,7 @@ export function App() {
               key={sample.id}
               sample={sample}
               index={index}
+              editingDisabled={bankEditingDisabled}
               playing={playingId === sample.id}
               playheadFrame={playingId === sample.id ? playheadFrame : null}
               theme={theme}
@@ -1116,6 +1141,7 @@ export function App() {
 function SampleRow({
   sample,
   index,
+  editingDisabled,
   playing,
   playheadFrame,
   theme,
@@ -1126,6 +1152,7 @@ function SampleRow({
 }: {
   sample: BankSample;
   index: number;
+  editingDisabled: boolean;
   playing: boolean;
   playheadFrame: number | null;
   theme: Theme;
@@ -1141,6 +1168,7 @@ function SampleRow({
         <span className="slot">{index + 1}</span>
         <input
           className="name"
+          disabled={editingDisabled}
           value={sample.name}
           maxLength={47}
           onChange={(event) => onUpdate({ name: event.target.value })}
@@ -1153,6 +1181,7 @@ function SampleRow({
               type="number"
               min={1}
               max={65535}
+              disabled={editingDisabled}
               value={sample.bpm}
               onChange={(event) => onUpdate({ bpm: Number(event.target.value) || 1 })}
             />
@@ -1164,6 +1193,7 @@ function SampleRow({
               type="number"
               min={1}
               max={65535}
+              disabled={editingDisabled}
               value={sample.beats}
               onChange={(event) => onUpdate({ beats: Number(event.target.value) || 1 })}
             />
@@ -1183,16 +1213,16 @@ function SampleRow({
         </button>
         <button
           onClick={() => onMove(-1)}
-          disabled={index === 0}
+          disabled={editingDisabled || index === 0}
           title="Move this sample up in the bank"
           aria-label="Move this sample up in the bank"
         >
           <ArrowUp size={16} />
         </button>
-        <button onClick={() => onMove(1)} title="Move this sample down in the bank" aria-label="Move this sample down in the bank">
+        <button disabled={editingDisabled} onClick={() => onMove(1)} title="Move this sample down in the bank" aria-label="Move this sample down in the bank">
           <ArrowDown size={16} />
         </button>
-        <button onClick={onRemove} title="Remove this sample from the bank" aria-label="Remove this sample from the bank">
+        <button disabled={editingDisabled} onClick={onRemove} title="Remove this sample from the bank" aria-label="Remove this sample from the bank">
           <Trash2 size={16} />
         </button>
       </div>

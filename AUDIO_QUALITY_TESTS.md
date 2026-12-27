@@ -63,7 +63,9 @@ and python3 tools/piko_control.py set --track 1 --sample 0 --pattern 15
 
 - `--track 1`…`8` or `all` is required for track edits. `--sample` is
   zero-based within the active bank. `--pattern 0..53` resets phase as A
-  does, then optional `--phase 0..63` sets B. Pattern 0 is empty, 15 is
+  does, then optional `--phase 0..63` sets the internal phase. Core's physical
+  B now selects 16 whole-step rotations (internal phases 0, 4, …, 60);
+  the diagnostic command retains finer resolution. Pattern 0 is empty, 15 is
   four hits, 52 is 15/16, 53 is 16/16. `--pitch 2048..8192` (4096 native),
   `--level 0..1000`. For globals alone omit `--track`: `--master 0..1024`,
   `--bpm 50..305`. A BPM edit under external sync rejects the entire edit.
@@ -123,9 +125,10 @@ corresponding `.uf2` combines the same code and that one bank for BOOTSEL.
 | `05-timing` | single impulse | silence | 71.3 Hz retrigger |
 
 Reduce monitor volume before loading: the first track starts on the **left
-signal**, not silence. The four slots are `L`, `C`, `R`, `R_max`. The current
-`kmap` selects `floor(3 * adc / 4095)`, so the last two slots contain identical
-audio and the right third works even if the ADC never reaches 4095.
+signal**, not silence. Use the three-slot `L`, `C`, `R` kits with Core's
+equal-width PRG selector: `floor(3 * adc / 4096)`. Older firmware through
+`1ebe125` needs the old four-slot kits with a duplicate `R_max`. On the new
+selector those old kits start the right signal at the midpoint, not at 2/3.
 Hold track 1 **without SHIFT** and move PRG from the middle to the intended
 stop to release pickup. Keep A and B still. Allow at least one full trigger
 interval after changing zones before measuring, since selection can change an

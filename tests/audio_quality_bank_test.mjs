@@ -65,16 +65,16 @@ test('production bank builder/parser preserves every generated PCM frame', () =>
   });
 });
 
-test('PRG thirds select exact PCM at both stops, including imperfect ADC endpoints', () => {
+test('PRG pairs store left, silence and right PCM in three distinct slots', () => {
   const signals = makeSignals();
   const pairs = makePrgPairs(signals);
   assert.equal(pairs.length, 5);
   pairs.forEach(({ samples }, i) => {
     const parsed = parseBankBlob(buildBankBlob(samples, CAPACITY, PCM16_FORMAT)).samples;
-    const select = (adc) => parsed[Math.floor(adc * (parsed.length - 1) / 4095)];
-    for (const adc of [0, 100, 1364]) assert.deepEqual(select(adc).pcm, signals[2 * i + 1].pcm);
-    for (const adc of [1365, 2048, 2729]) assert.deepEqual(select(adc).pcm, signals[0].pcm);
-    for (const adc of [2730, 3995, 4094, 4095]) assert.deepEqual(select(adc).pcm, signals[2 * i + 2].pcm);
+    assert.equal(parsed.length, 3);
+    assert.deepEqual(parsed[0].pcm, signals[2 * i + 1].pcm);
+    assert.deepEqual(parsed[1].pcm, signals[0].pcm);
+    assert.deepEqual(parsed[2].pcm, signals[2 * i + 2].pcm);
     assert.equal(new Set(parsed.map((s) => s.name)).size, parsed.length);
   });
 });

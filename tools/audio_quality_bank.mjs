@@ -61,11 +61,8 @@ export function makePrgPairs(signals = makeSignals()) {
     ['04-high-sweep', high, sweep],
     ['05-timing', impulse, retrigger],
   ].map(([label, left, right]) => {
-    // Track + PRG selects floor(adc * (count - 1) / 4095). With four slots,
-    // 0,1,2 each occupy a third and slot 3 is selected only at exactly 4095.
-    // Give that last code the same PCM as the rest of the right-hand zone.
-    const samples = [left, silence, right, right].map((s, i) => {
-      const name = `${['L', 'C', 'R', 'R_max'][i]}_${s.name}`;
+    const samples = [left, silence, right].map((s, i) => {
+      const name = `${['L', 'C', 'R'][i]}_${s.name}`;
       return { ...s, name, id: name };
     });
     return { label, samples };
@@ -166,7 +163,7 @@ async function writeKit(prefix, samples, firmware, binary, pages, paired) {
     ...(paired ? {
       prg: { left: samples[0].name, center: samples[1].name, right: samples[2].name },
       safety: 'Lower monitor volume before boot: track 1 starts on the LEFT signal. Check input headroom before moving right.',
-      limitations: 'Hold track 1 without SHIFT and move PRG across zones. R_max duplicates R. Sweep needs 4 s without retrigger.',
+      limitations: 'Requires equal-width PRG selection. Hold track 1 without SHIFT. Sweep needs 4 s without retrigger.',
     } : {
       safety: 'Start with 00_silence. Reduce speaker/monitor volume. Check input headroom before 02.',
       limitations: 'Sweep needs an uninterrupted 4 s playback. 10 deliberately tests abrupt retrigger.',
