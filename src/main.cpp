@@ -326,7 +326,7 @@ static void clean_out_fired(const PikoSyncEvent& out) {
   }
   for (uint8_t v = 0; v < NUM_VOICES; ++v)
     if (out.mask & (1u << v))
-      piko_sample_manager_midi_note(out.notes[v], out.velocities[v]);
+      piko_sample_manager_midi_note(out.notes[v], out.velocities[v], out.epoch, out.due_us);
 }
 
 static void stage_clean_out(uint8_t phase, uint8_t mask, uint32_t due,
@@ -427,15 +427,13 @@ static inline int32_t render_delay_wet(int32_t input) {
   return tap;
 }
 
+#if !PIKO_CLEAN_AUDIO
 static inline void trigger_voice(uint8_t v) {
   voice[v].sampleindex = 0;
   voice[v].isPlaying = true;
-#if PIKO_CLEAN_AUDIO
-  piko_sample_manager_midi_note(midi_notes_set[v], voice[v].level >> 3);
-#else
   MidiOut_on(midiout, midi_notes_set[v], (uint8_t)(voice[v].level >> 3));  // 0..125
-#endif
 }
+#endif
 
 void param_set_bpm(uint16_t bpm) {
   if (bpm < BPM_MIN) bpm = BPM_MIN;

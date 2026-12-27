@@ -91,7 +91,13 @@ extern "C" {
 
 // MIDI FIFO size of TX and RX
 #define CFG_TUD_MIDI_RX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 512 : 64)
+#if PIKO_CLEAN_AUDIO
+// Only one USB-MIDI event may wait behind the in-flight transfer.
+// The application can expire unsent drum hits, TinyUSB's FIFO cannot.
+#define CFG_TUD_MIDI_TX_BUFSIZE   4
+#else
 #define CFG_TUD_MIDI_TX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 512 : 64)
+#endif
 
 #ifdef __cplusplus
 }

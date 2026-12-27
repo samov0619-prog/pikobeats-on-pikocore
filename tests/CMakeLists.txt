@@ -37,6 +37,11 @@ target_compile_options(piko_sync_output_test PRIVATE -Wall -Wextra -Werror -UNDE
 target_link_libraries(piko_sync_output_test PRIVATE Threads::Threads)
 add_test(NAME sync_output COMMAND piko_sync_output_test)
 
+add_executable(piko_midi_test midi_test.cpp)
+target_include_directories(piko_midi_test PRIVATE ../src)
+target_compile_options(piko_midi_test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME midi_output COMMAND piko_midi_test)
+
 add_executable(piko_led_test led_test.cpp)
 target_include_directories(piko_led_test PRIVATE fake_sdk .. ../src)
 target_compile_definitions(piko_led_test PRIVATE PIKO_CLEAN_AUDIO=1)
