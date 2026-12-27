@@ -37,7 +37,9 @@ pikocore. Сохранено всё из PikoBeats:
 
 Из официального pikocore оставлено: **Sync IN** (внешний клок + MIDI-clock),
 **Sync OUT** (как в стоке), банк сэмплов по USB, LPF + distortion, мастер-громкость,
-сохранение во flash, MIDI-out на каждый удар.
+сохранение во flash. USB-MIDI OUT на каждый удар остался только в legacy.
+Core работает по USB CDC без режима MIDI-контроллера. История и результаты
+эксперимента — `CORE_AUDIO.md`, коммит `5a1543a`.
 
 Точная карта оригинального PikoBeats и подтверждённые различия собраны в
 [`PIKOBEATS_REFERENCE.md`](PIKOBEATS_REFERENCE.md).

@@ -18,7 +18,7 @@
 //   - PikoAudioBank/PikoSampleManager as the drum kit (USB-loadable, up to 128 samples)
 //
 // ADDED pikocore extras (only on SHIFT pages, so the core UX is untouched):
-//   - global LPF + distortion, master volume, flash save, MIDI note out per hit
+//   - master volume, flash save; legacy only: LPF, distortion and USB-MIDI OUT
 //
 // CONTROLS
 //   Hold a track button (0..7) -> that track is selected; with it held:
@@ -68,7 +68,9 @@
 #include "doth/knob.h"
 #include "doth/led.h"
 #include "doth/ledarray.h"
+#if !PIKO_CLEAN_AUDIO
 #include "doth/midi_out.h"
+#endif
 #include "doth/onewiremidi.h"
 #include "doth/runningavg.h"
 #include "doth/trigger_out.h"
@@ -153,8 +155,10 @@ uint8_t save_source[FLASH_PAGE_SIZE] = {};
 bool has_return_draft = false;
 int8_t preview_slot = -1;
 
-// ------------------------------------------------------------------ midi map
+#if !PIKO_CLEAN_AUDIO
+MidiOut *midiout;
 uint8_t midi_notes_set[8] = {36, 38, 40, 41, 43, 45, 47, 48};
+#endif
 
 // ------------------------------------------------------------------ I/O
 Button input_button[NUM_BUTTONS];
@@ -162,7 +166,6 @@ Button input_shift;
 Knob input_knob[NUM_KNOBS];
 LEDArray ledarray;
 TriggerOut output_trigger;  // SYNC OUT
-MidiOut *midiout;
 Onewiremidi *onewiremidi;
 
 // ------------------------------------------------------------------ voices
@@ -324,27 +327,14 @@ static void clean_out_fired(const PikoSyncEvent& out) {
     beat_led = 1 - beat_led;
     gpio_put(LED_PIN, beat_led);
   }
-  for (uint8_t v = 0; v < NUM_VOICES; ++v)
-    if (out.mask & (1u << v))
-      piko_sample_manager_midi_note(out.notes[v], out.velocities[v], out.epoch, out.due_us);
 }
 
-static void stage_clean_out(uint8_t phase, uint8_t mask, uint32_t due,
-                            uint32_t epoch, const voice_t* voices) {
+static void stage_clean_out(uint8_t phase, uint32_t due, uint32_t epoch) {
   if (clean_pending_out_count == 64) {
     __atomic_fetch_add(&clean_output_dropped, 1, __ATOMIC_RELAXED);
     return;
   }
-  auto& out = clean_pending_out[clean_pending_out_count++];
-  out = {};
-  out.epoch = epoch;
-  out.phase = phase;
-  out.mask = mask;
-  out.due_us = due;
-  for (uint8_t v = 0; v < NUM_VOICES; ++v) {
-    out.notes[v] = midi_notes_set[v];
-    out.velocities[v] = voices[v].level >> 3;
-  }
+  clean_pending_out[clean_pending_out_count++] = {epoch, due, phase};
 }
 
 #endif
@@ -553,14 +543,12 @@ static void render_pcm_block(int16_t* frames, size_t count, const PikoAudioBlock
     if (!bank_ready) return;
     const uint32_t output_us =
         (block.input_time_q32 + block.us_per_frame_q32 * (i + block.latency_frames)) >> 32;
-    uint8_t mask = 0;
     for (uint8_t v = 0; v < NUM_VOICES; ++v) {
       if (!track_triggers_at(v, phase)) continue;
       voice[v].sampleindex = 0;
       voice[v].isPlaying = true;
-      mask |= 1u << v;
     }
-    stage_clean_out(phase, mask, output_us, block.epoch, voice);
+    stage_clean_out(phase, output_us, block.epoch);
   };
   auto source = [&](uint32_t us, piko_sequence::Event& event) {
     const uint32_t ints = spin_lock_blocking(clean_input_lock);
@@ -1010,9 +998,6 @@ int main(void) {
       sleep_ms(1);
     }
   }
-#if PIKO_CLEAN_AUDIO
-  piko_sample_manager_init_midi();
-#endif
   multicore_launch_core1(piko_sample_manager_core);
 
   // Keep the legacy backend untouched as a control build.
@@ -1047,7 +1032,9 @@ int main(void) {
   adc_init();
   for (uint8_t i = 0; i < NUM_KNOBS; i++) input_knob[i].Init(i, 50);
 
+#if !PIKO_CLEAN_AUDIO
   midiout = MidiOut_malloc(0, true);
+#endif
   output_trigger.Init(TRIGO_PIN, 10, MAIN_LOOP_HZ);  // SYNC OUT
 
   onewiremidi = Onewiremidi_new(pio1, 0, CLOCK_PIN, midi_note_on, midi_note_off,

@@ -45,6 +45,12 @@ Then upload the `build/pikocore.uf2` to your pico.
 
 ### customization
 
+The clean Core build (`PIKO_CLEAN_AUDIO=ON`) uses USB CDC only (`2e8a:4001`).
+Use the updated web loader for this ID. It also supports older CDC + MIDI
+firmware (`2e8a:4009`). USB-MIDI controller work is archived in `5a1543a`;
+see `CORE_AUDIO.md` for measurements and the decision. Clock input on the
+physical Sync jack is independent of USB-MIDI.
+
 If you want to turn off the LED, change `WS2812_ENABLED=1` to `WS2812_ENABLED=0` in the `target_compile_definitions.cmake` file.
 
 If you want to use MIDI instead of clock in (requires [itty bitty midi](https://ittybittymidi.com)) then set `MIDI_IN_ENABLED=1` in the `target_compile_definitions.cmake` file.

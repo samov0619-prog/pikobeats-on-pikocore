@@ -41,7 +41,7 @@ int64_t alarm(alarm_id_t, void* data) {
   spin_unlock(lock, ints);
   if (fired) on_fired(slot.event);
   // Scheduling and alarm execution share core0. Keep the slot occupied until
-  // its callback has finished consuming the note/velocity payload.
+  // its callback has finished consuming the phase event.
   if (repeat == 0) slot.used = false;
   return repeat;
 }

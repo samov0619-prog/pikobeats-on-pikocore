@@ -80,7 +80,12 @@ extern "C" {
 #define CFG_TUD_CDC             1
 #define CFG_TUD_MSC             0
 #define CFG_TUD_HID             0 
-#define CFG_TUD_MIDI            1 
+// Core is a CDC-only device. One-wire clock input is on GPIO, not USB.
+#if PIKO_CLEAN_AUDIO
+#define CFG_TUD_MIDI            0
+#else
+#define CFG_TUD_MIDI            1
+#endif
 #define CFG_TUD_VENDOR          0
 
 // CDC FIFO size of TX and RX. Metadata responses can exceed one 64-byte USB
@@ -89,13 +94,8 @@ extern "C" {
 #define CFG_TUD_CDC_RX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 512 : 256)
 #define CFG_TUD_CDC_TX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 1024 : 1024)
 
-// MIDI FIFO size of TX and RX
+#if CFG_TUD_MIDI
 #define CFG_TUD_MIDI_RX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 512 : 64)
-#if PIKO_CLEAN_AUDIO
-// Only one USB-MIDI event may wait behind the in-flight transfer.
-// The application can expire unsent drum hits, TinyUSB's FIFO cannot.
-#define CFG_TUD_MIDI_TX_BUFSIZE   4
-#else
 #define CFG_TUD_MIDI_TX_BUFSIZE   (TUD_OPT_HIGH_SPEED ? 512 : 64)
 #endif
 

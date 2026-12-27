@@ -26,9 +26,11 @@ def device(usb_path):
         for parent in entry.resolve().parents:
             if not (parent / "idVendor").is_file():
                 continue
-            if (parent / "product").is_file() and all(
-                (parent / key).read_text().strip() == value
-                for key, value in (("idVendor", "2e8a"), ("idProduct", "4009"), ("product", "pikocore"))
+            if (
+                (parent / "product").is_file()
+                and (parent / "idVendor").read_text().strip() == "2e8a"
+                and (parent / "idProduct").read_text().strip() in ("4001", "4009")
+                and (parent / "product").read_text().strip() == "pikocore"
             ):
                 ports[parent.name] = "/dev/" + entry.name
             break

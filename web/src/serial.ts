@@ -41,8 +41,10 @@ const LINE_TIMEOUT_MS = 5000;
 const WRITE_READY_TIMEOUT_MS = 5000;
 const WRITE_DONE_TIMEOUT_MS = 60000;
 const ERASE_TIMEOUT_MS = 10000;
-const PIKOCORE_USB_VENDOR_ID = 0x2e8a;
-const PIKOCORE_USB_PRODUCT_ID = 0x4009;
+const PIKOCORE_USB_FILTERS = [
+  { usbVendorId: 0x2e8a, usbProductId: 0x4001 }, // Core: CDC
+  { usbVendorId: 0x2e8a, usbProductId: 0x4009 }, // Older builds: CDC + MIDI
+];
 const BOOTSEL_MAGIC_BAUD_RATE = 1200;
 const BOOTSEL_SIGNAL_DELAY_MS = 50;
 
@@ -68,9 +70,7 @@ export class PikocoreSerial {
     if (!navigator.serial) {
       throw new Error('Web Serial is not available in this browser');
     }
-    this.port = await navigator.serial.requestPort({
-      filters: [{ usbVendorId: PIKOCORE_USB_VENDOR_ID, usbProductId: PIKOCORE_USB_PRODUCT_ID }],
-    });
+    this.port = await navigator.serial.requestPort({ filters: PIKOCORE_USB_FILTERS });
     const info = this.port.getInfo?.();
     this.log(`selected VID=${hex(info?.usbVendorId)} PID=${hex(info?.usbProductId)}`);
     await this.port.open({ baudRate: 115200, bufferSize: 4096 });
@@ -94,9 +94,7 @@ export class PikocoreSerial {
     if (!navigator.serial) {
       throw new Error('Web Serial is not available in this browser');
     }
-    const port = await navigator.serial.requestPort({
-      filters: [{ usbVendorId: PIKOCORE_USB_VENDOR_ID, usbProductId: PIKOCORE_USB_PRODUCT_ID }],
-    });
+    const port = await navigator.serial.requestPort({ filters: PIKOCORE_USB_FILTERS });
     if (this.port) await this.closeCurrentPort(true);
     const info = port.getInfo?.();
     this.log(`bootloader reset target VID=${hex(info?.usbVendorId)} PID=${hex(info?.usbProductId)}`);
